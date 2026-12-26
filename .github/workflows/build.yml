@@ -1,0 +1,98 @@
+name: build-v50-kernel
+
+# V50 (flashlm) SWEET XNU 8796 kernel with:
+#   * Synaptics S3707/S3706 TouchComm touch (SE17, 0x20, gpio54/122/59/152)
+#   * volume-up on PM8150 GPIO6 (instead of the Xiaomi sweet PM6150L GPIO4)
+# Reuses the proven raphael/guacamole kernel build (ios-sweet + darwin-xnu-build,
+# MACHINE_CONFIG=SWEET, KERNEL_CONFIG=DEVELOPMENT, MACOS_VERSION=13.5).
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'patches/**'
+      - '.github/workflows/build.yml'
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: macos-15
+    timeout-minutes: 240
+    env:
+      MACOS_VERSION: "13.5"
+      MACHINE_CONFIG: SWEET
+      KERNEL_CONFIG: DEVELOPMENT
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: v50
+      - name: Checkout ios-sweet (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: dipa-studio/ios-sweet
+          ref: 45263bee51df4a0f55cdf9c649af886399488ddb
+          path: ios-sweet
+      - name: Checkout raphael patches (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: JohnLeeeeeee678/UniXNU-raphael
+          ref: a369063a23e8e30e5a5c3a6035c0d569a3b994cb
+          path: raphael
+      - name: Fetch darwin-xnu-build (pinned) and overlay patches
+        run: |
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 https://github.com/blacktop/darwin-xnu-build 663906528d1cd5ea8fde7de6f16de73db9511549
+          git -C dxb checkout -q FETCH_HEAD
+          cp ios-sweet/xnu/patches/*.patch ios-sweet/xnu/patches/*.sh dxb/patches/
+          cp raphael/patches/01*.patch dxb/patches/
+          cp v50/patches/02*.patch dxb/patches/
+          ls dxb/patches/02*.patch
+          sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
+      - name: Host dependencies
+        run: |
+          brew install jq gum bash cmake ninja
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
+          sudo chmod +x /usr/local/bin/xcodes
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          xcrun --find iig
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Build XNU 8796 (SWEET platform, arm64)
+        working-directory: dxb
+        env:
+          MAKEFLAGS: '-k'
+        run: |
+          set -o pipefail
+          bash build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+      - name: Stage the kernel as kernel.macho
+        run: |
+          mkdir -p out
+          K=""
+          while IFS= read -r f; do
+            sz=$(wc -c < "$f" | tr -d ' ')
+            [ "$sz" -gt 2000000 ] || continue
+            magic=$(od -An -tx1 -N4 "$f" | tr -d ' \n')
+            if [ "$magic" = "cffaedfe" ]; then K="$f"; break; fi
+          done < <(find dxb -type f -name 'kernel*' 2>/dev/null)
+          if [ -z "$K" ]; then echo "no Mach-O kernel found"; exit 1; fi
+          echo "picked kernel: $K"
+          cp "$K" out/kernel.macho
+          ls -la out/kernel.macho
+          echo "--- verify our patches landed ---"
+          strings -a out/kernel.macho | grep -c 'TouchComm ready' || true
+          strings -a out/kernel.macho | grep -c 'gpio6-apid' || true
+          strings -a out/kernel.macho | grep -c 'V50_TOUCH' || true
+      - name: Upload kernel
+        uses: actions/upload-artifact@v4
+        with:
+          name: v50-kernel
+          path: out/kernel.macho
+          if-no-files-found: error
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
