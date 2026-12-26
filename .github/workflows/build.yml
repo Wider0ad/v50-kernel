@@ -15,7 +15,9 @@ permissions:
   contents: read
 jobs:
   kernel:
-    runs-on: macos-15
+    # macos-15 (arm64) sat in the provisioning queue for >15 min and was cancelled;
+    # the legacy x86_64 pool (macos-15-intel) starts.  XNU is cross-built for arm64.
+    runs-on: macos-15-intel
     timeout-minutes: 240
     env:
       MACOS_VERSION: "13.5"
