@@ -1,14 +1,14 @@
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -1,18 +1,40 @@
+@@ -1,17 +1,30 @@
  /*
 - * SWEET SE7 FIFO I2C / GT9896 Yellowstone / Focaltech 54:52 bring-up.
 - * Call once after the scheduler is running; all work runs on one thread.
 - * Requires ABL-loaded GENI I2C firmware; votes L11C through sweet_rpmh.c.
 - * No firmware/config upload or direct PMIC writes. Only IC data write:
 - * zero to GT9896's event status after reading a report. See touch2/report.md.
-+ * LG V50 ThinQ (flashlm, LM-V500N, SM8150) touch: Synaptics TouchComm (TCM)
-+ * at I2C address 0x20 on the SE17 lines (GPIO55/GPIO56).
++ * LG V50 ThinQ (flashlm, LM-V500N, SM8150) touch: Synaptics S3707 over RMI4
++ * at I2C address 0x20 on the SE17 lines (TLMM GPIO55/GPIO56).
   *
 - * Boot-arg sweettouchboard=1 selects raphael (Redmi K20 Pro / Mi 9T Pro,
 - * SM8150): QUPv3 wrapper 2 SE2 (QUP19) I2C and a GT9886 Normandy at 0x5d.
@@ -21,39 +21,29 @@
 + * (arch/arm64/boot/dts/lge/sm8150-flash/sm8150-flash-touch-synaptics-s3707.dtsi):
 + * synaptics_s3707@20 on qupv3_se17_i2c, reg 0x20, irq TLMM gpio122, reset
 + * TLMM gpio54, vdd-gpio TLMM gpio152, vcl-gpio TLMM gpio59, max_x 1439,
-+ * max_y 3119.  These are the same pins and address the LG G8X (mh2lm) uses,
-+ * so this is the G8X TouchComm driver adapted to flashlm: the touch moves
-+ * to the V50's presented 1125x2436 canvas (the GUI occupies the top-left
-+ * 1125x2436 of the 1440x3120 panel) and the TLMM base is the SM8150 one.
++ * max_y 3119.
 + *
-+ * (Original G8X notes:) LG G8X ThinQ (mh2lm, SM8150) touch: Synaptics TouchComm (TCM) at I2C
-+ * address 0x20 on the SE17 lines (gpio55/gpio56).
-+ *
-+ * Board facts are from the LG Windows ACPI tables: TSC1 (_HID "SNPTSTCM" in
-+ * Mu-Silicium's mh2 DSDT, MSHW1003 in aloha-mh2lm's) is I2C 0x20 at 400 kHz
-+ * on \_SB.IC18 (= 0x00C80000 = SE17), interrupt TLMM gpio122 (level, active
-+ * low, pull-up), reset TLMM gpio54. Its PEP D0 sequence drives TLMM gpio59
-+ * and gpio152 high, waits, then raises gpio54; there is no PMIC or RPMh rail
-+ * in it, so this driver never votes a regulator.
-+ *
-+ * Transport: SE17's FIFO interface is fused off on SM8150 (guacamole,
-+ * sweet_touch_sec.c), so I2C is bit-banged on the two GPIOs exactly as there
-+ * (open-drain emulation, SDA/SCL auto-swapped when nothing acknowledges).
-+ * TouchComm over I2C has no register address: plain reads and writes.
-+ *
-+ * Protocol: TouchComm v1/v2 from UniXNU-Pagani-Drivers PaganiInput/S3910.c
-+ * (Copyright (c) 2026 UniXNU contributors, BSD-2-Clause-Patent), reduced to
-+ * the generic sequence: identify, application info, set and read back the
-+ * touch report format, enable the touch report. The S3910-only HBP steps
-+ * (report 0x23, dynamic config 0x11 = LBP) are left out. Controller
-+ * firmware is never written, erased or flashed; a controller in bootloader
-+ * mode is reported and left alone.
++ * The G8X (mh2lm) port used TouchComm for its S3706, but the V50's S3707 is a
++ * page/register RMI4 part: page select at register 0xFF, then 8-bit register
++ * reads/writes (LG touch_s3707.c s3707_read/s3707_write and
++ * touch_s3707_rmi_dev.c).  This driver follows the LG flow closely:
++ *   - power/reset: gpio59 + gpio152 high, reset gpio54 low -> high, 200 ms
++ *   - PDT scan (page 0..9, 0x00E9 down by 6 bytes): find F01 and F12
++ *   - F12 query 4/5 and 7/8: control/data register-presence bitmaps ->
++ *     physical register addresses
++ *   - F01: if device status 0x81, write control 0x80 (set configured);
++ *     interrupt enable |= 0x04 (ABS0) | 0x20 (CUSTOM)
++ *   - F12 ctrl[20] (finger report): 3-byte read, byte 2 |= 0x02
++ *   - poll: F01 status, F12 data[15] (touch attention, 2 bytes), then
++ *     data[1] finger blocks (8 bytes each: type, x lo/hi, y lo/hi, z, wx, wy)
++ *     for type 1 = finger; coordinates scale from the sensor max to the
++ *     1125x2436 canvas SweetHID expects.
++ * No firmware/config upload and no PMIC writes.  Boot args: sweettouch,
++ * sweettouchdelay, sweettouchflip (bit0 mirror x, bit1 mirror y, bit2 swap).
   */
-+
  #if defined(ARM64_BOARD_CONFIG_SWEET)
  #include <sys/param.h>
- #include <sys/systm.h>
-@@ -26,138 +48,58 @@
+@@ -26,138 +39,57 @@
  extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
  /* Mach MIG declaration is not included by BSD's exported thread.h. */
  extern kern_return_t thread_terminate(thread_t);
@@ -194,7 +184,7 @@
 +#define TS_PIN_I2C_A    55u
 +#define TS_PIN_I2C_B    56u
 +
-+#define TCM_CONTACTS    10u
++#define RMI_MAX_FINGERS 10u
 +/* V50 presented canvas: the GUI lives in the top-left 1125x2436 of the
 + * 1440x3120 panel, which is exactly the touch coordinate space SweetHID
 + * expects (it reads the 1125x2436 console video). */
@@ -202,7 +192,6 @@
 +#define V50_TOUCH_SPACE_H 2436
 +/* SM8150 TLMM base; the four tile arrays are at +0x1M/+0x5M/+0x9M/+0xdM. */
 +#define V50_TLMM_BASE   0x03000000u
-+#define TCM_PAYLOAD_MAX 512u
 +
 +/* ---- TLMM (SM8150: four tile arrays, as sweet_touch_sec.c) ---- */
 +
@@ -239,7 +228,7 @@
  {
  	uint32_t v = *(volatile uint32_t *)(base + off);
  	__asm__ volatile("dmb oshld" ::: "memory");
-@@ -165,779 +107,830 @@
+@@ -165,779 +97,648 @@
  }
  
  static void
@@ -474,122 +463,118 @@
 +	return err;
 +}
 +
-+/* ---- TouchComm (from PaganiInput/S3910.c, see the header comment) ---- */
++
++/* ---- Synaptics RMI4 (LG touch_s3707.c / touch_s3707_rmi_dev.c) ---- */
++
++#define RMI_PAGE_SELECT  0xffu
++#define RMI_PDT_START    0xE9u
++#define RMI_PDT_END      0xD0u
++#define RMI_PDT_SIZE     6u
++#define RMI_FINGER_SIZE  8u
++
++static unsigned ts_flip;
++static unsigned ts_events;
++static unsigned ts_reports;
 +
 +static struct {
-+	uint16_t max_x, max_y, config_size, max_write, max_read;
-+	uint8_t mode, code, ready, crc, version, sequence;
-+	uint16_t length;
-+	uint8_t command;
-+	const char *stage;
-+	uint32_t detail;
-+	uint8_t payload[TCM_PAYLOAD_MAX];
-+} tcm;
-+
-+static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | (uint16_t)p[1] << 8); }
-+static uint32_t le32(const uint8_t *p) { return le16(p) | (uint32_t)le16(p + 2) << 16; }
-+
-+/* Report format: object count (0x18, 8 bits), then per object index (6),
-+ * classification (7), x (8, 16 bits), y (9, 16 bits); end (3). */
-+static const uint8_t tcm_format[] = {0x18, 8, 1, 6, 8, 7, 8, 8, 16, 9, 16, 3, 0};
-+
-+static uint8_t
-+crc6(const uint8_t *p, unsigned bits)
-+{
-+	uint8_t crc = 0x3f;
-+	for (unsigned i = 0; i < bits; ++i) {
-+		unsigned bit = ((crc >> 5) ^ (p[i / 8] >> (7 - i % 8))) & 1;
-+		crc = (uint8_t)(((crc << 1) & 0x3f) ^ (bit ? 3 : 0));
-+	}
-+	return crc;
-+}
++	uint8_t page, query, cmd, ctrl, data;
++} rmi_f01, rmi_f12;
++static bool rmi_have_f01, rmi_have_f12;
++static uint8_t rmi_ctrl_map[96], rmi_data_map[96];
++static unsigned rmi_ctrl_count, rmi_data_count;
++static uint8_t rmi_max_fingers = RMI_MAX_FINGERS;
++static uint8_t rmi_object_report;
++static uint16_t rmi_max_x = 1439, rmi_max_y = 3119;
++static int rmi_page = -1;
 +
 +static uint16_t
-+crc16(const uint8_t *p, unsigned size)
++rmi_le16(const uint8_t *p)
 +{
-+	uint16_t crc = 0xffff;
-+	for (unsigned i = 0; i < size; ++i) {
-+		crc ^= (uint16_t)p[i] << 8;
-+		for (unsigned b = 0; b < 8; ++b) {
-+			crc = (uint16_t)((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0));
++	return (uint16_t)(p[0] | (uint16_t)p[1] << 8);
++}
++
++/* RMI4 read: write the register address, repeated start, read n bytes. */
++static int
++ts_i2c_write_read(const uint8_t *tx, size_t tn, uint8_t *rx, size_t rn)
++{
++	int err;
++	bb_start();
++	bb_tx_byte((uint8_t)(TS_ADDR << 1));
++	err = bb_ack();
++	for (size_t i = 0; i < tn && err == 0; ++i) {
++		bb_tx_byte(tx[i]);
++		err = bb_ack();
++	}
++	if (err == 0) {
++		bb_start();	/* repeated start */
++		bb_tx_byte((uint8_t)((TS_ADDR << 1) | 1u));
++		err = bb_ack();
++		for (size_t i = 0; i < rn && err == 0; ++i) {
++			rx[i] = bb_rx_byte(i + 1u < rn);
 +		}
 +	}
-+	return crc;
++	bb_stop();
++	if (err) {
++		ts_i2c_errors++;
++	}
++	return err;
 +}
 +
 +static int
-+write_v2(uint8_t cmd, const uint8_t *data, unsigned length)
++rmi_set_page(uint8_t page)
 +{
-+	static uint8_t packet[TCM_PAYLOAD_MAX + 6];
-+	unsigned size = 4 + length + (length ? 2 : 0);
-+	tcm.stage = "write";
-+	tcm.detail = length;
-+	if (length > TCM_PAYLOAD_MAX || (length && !data) || (tcm.max_write && size > tcm.max_write)) {
-+		return -90;
++	if (rmi_page == page) {
++		return 0;
 +	}
-+	packet[0] = cmd;
-+	packet[1] = (uint8_t)length;
-+	packet[2] = (uint8_t)(length >> 8);
-+	packet[3] = (uint8_t)((tcm.sequence++ & 1) << 6);
-+	packet[3] |= crc6(packet, 26);
-+	if (length) {
-+		memcpy(packet + 4, data, length);
-+		uint16_t crc = crc16(packet, length + 4);
-+		packet[length + 4] = (uint8_t)(crc >> 8);
-+		packet[length + 5] = (uint8_t)crc;
++	uint8_t tx[2] = {RMI_PAGE_SELECT, page};
++	int err = ts_i2c_write(tx, sizeof tx);
++	if (!err) {
++		rmi_page = page;
 +	}
-+	return ts_i2c_write(packet, size);
++	return err;
 +}
 +
 +static int
-+response_v2(void)
++rmi_read(uint8_t page, uint8_t addr, void *buf, size_t n)
 +{
-+	/* One driver thread: static keeps the buffer off the 16 KiB kernel stack. */
-+	static uint8_t body[TCM_PAYLOAD_MAX + 6];
-+	uint8_t head[4];
-+	tcm.stage = "header";
-+	tcm.detail = 0;
-+	int rc = ts_i2c_read(head, sizeof head);
-+	if (rc) {
-+		return rc;
++	int err = rmi_set_page(page);
++	if (err) {
++		return err;
 +	}
-+	tcm.detail = le32(head);
-+	if (crc6(head, 32)) {
-+		return -74;
-+	}
-+	tcm.code = head[0];
-+	tcm.length = le16(head + 1);
-+	int discard = tcm.length > TCM_PAYLOAD_MAX;
-+	if (discard && (tcm.ready || tcm.code != 0x23)) {
++	uint8_t tx[1] = {addr};
++	return ts_i2c_write_read(tx, sizeof tx, (uint8_t *)buf, n);
++}
++
++static int
++rmi_write(uint8_t page, uint8_t addr, const void *buf, size_t n)
++{
++	if (n > 16) {
 +		return -90;
 +	}
-+	unsigned cap = tcm.max_read ? tcm.max_read : 256;
-+	if (cap > sizeof body) {
-+		cap = sizeof body;
++	int err = rmi_set_page(page);
++	if (err) {
++		return err;
 +	}
-+	if (cap <= 6) {
-+		tcm.stage = "read limit";
-+		tcm.detail = cap;
-+		return -90;
-+	}
-+	for (unsigned offset = 0; offset < tcm.length;) {
-+		unsigned size = tcm.length - offset;
-+		if (size > cap - 6) {
-+			size = cap - 6;
-+		}
-+		for (unsigned retry = 0; retry < 5; ++retry) {
-+			rc = write_v2(retry ? 8 : 7, NULL, 0);
-+			if (rc) {
-+				return rc;
++	uint8_t tx[17];
++	tx[0] = addr;
++	memcpy(tx + 1, buf, n);
++	return ts_i2c_write(tx, n + 1);
++}
++
++static int
++rmi_discover(void)
++{
++	memset(&rmi_f01, 0, sizeof rmi_f01);
++	memset(&rmi_f12, 0, sizeof rmi_f12);
++	rmi_have_f01 = rmi_have_f12 = false;
++	for (unsigned page = 0; page < 10; ++page) {
++		for (int addr = (int)RMI_PDT_START; addr >= (int)RMI_PDT_END; addr -= (int)RMI_PDT_SIZE) {
++			uint8_t d[RMI_PDT_SIZE];
++			int err = rmi_read((uint8_t)page, (uint8_t)addr, d, sizeof d);
++			if (err) {
++				return err;
 +			}
-+			tcm.stage = "continued";
-+			tcm.detail = 0;
-+			rc = ts_i2c_read(body, size + 6);
-+			if (rc) {
-+				return rc;
-+			}
-+			tcm.detail = le32(body);
-+			if (!crc6(body, 32) && !crc16(body, size + 6)) {
++			if (d[5] == 0) {
  				break;
  			}
 -		}
@@ -600,170 +585,7 @@
 -		}
 -		st.clk_sel = level;
 -		printf("SWEET TOUCH: DFS level %u is XO/1\n", level);
-+			tcm.stage = "body CRC";
-+			if (retry == 4) {
-+				return -74;
-+			}
-+		}
-+		if (!discard) {
-+			memcpy(tcm.payload + offset, body + 4, size);
-+		}
-+		offset += size;
-+	}
-+	return 0;
-+}
-+
-+static int
-+exchange_v2(uint8_t cmd, const uint8_t *data, unsigned length)
-+{
-+	uint8_t sequence = tcm.sequence;
-+	for (unsigned retry = 0; retry < 5; ++retry) {
-+		/* A requested retransmission keeps the original sequence bit. */
-+		tcm.sequence = sequence;
-+		int rc = write_v2(cmd, data, length);
-+		if (rc) {
-+			return rc;
-+		}
-+		ts_wait(1);
-+		rc = response_v2();
-+		if (rc) {
-+			return rc;
-+		}
-+		if (tcm.code != 8 && tcm.code != 0xfe) {
-+			return 0;
-+		}
-+	}
-+	tcm.stage = "retry";
-+	tcm.detail = tcm.code;
-+	return -5;
-+}
-+
-+static int
-+request_v2(uint8_t cmd, const uint8_t *data, unsigned length)
-+{
-+	unsigned cap = tcm.max_write ? tcm.max_write : TCM_PAYLOAD_MAX + 6, offset = 0;
-+	if (cap > TCM_PAYLOAD_MAX + 6) {
-+		cap = TCM_PAYLOAD_MAX + 6;
-+	}
-+	tcm.stage = "write limit";
-+	tcm.detail = cap;
-+	if (length > TCM_PAYLOAD_MAX || (length && (!data || cap <= 6)) || cap < 4) {
-+		return -90;
-+	}
-+	do {
-+		unsigned size = length - offset;
-+		if (size && size > cap - 6) {
-+			size = cap - 6;
-+		}
-+		int rc = exchange_v2(offset ? 1 : cmd, data ? data + offset : NULL, size);
-+		if (rc) {
-+			return rc;
-+		}
-+		if (tcm.code == 0x10 && cmd != 2) {
-+			tcm.stage = "restart";
-+			return -104;
-+		}
-+		if (tcm.code < 0x10 && tcm.code != 1 && tcm.code != 4 && tcm.code != 7) {
-+			tcm.stage = "reply";
-+			tcm.detail = tcm.code;
-+			return -5;
-+		}
-+		offset += size;
-+	} while (offset < length);
-+	return 0;
-+}
-+
-+static int
-+message(void)
-+{
-+	static uint8_t body[TCM_PAYLOAD_MAX + 7];
-+	uint8_t head[4];
-+
-+	if (tcm.version == 2) {
-+		return exchange_v2(0x0a, NULL, 0);
-+	}
-+	tcm.stage = "header";
-+	tcm.detail = 0;
-+	int rc = ts_i2c_read(head, sizeof head);
-+	if (rc) {
-+		return rc;
-+	}
-+	tcm.detail = le32(head);
-+	if (head[0] != 0xa5) {
-+		if (!tcm.version && tcm.detail && tcm.detail != 0xffffffff && !crc6(head, 32)) {
-+			tcm.version = 2;    /* identify through a fresh v2 command */
-+			return 0;
-+		}
-+		return -71;
-+	}
-+	tcm.version = 1;
-+	tcm.code = head[1];
-+	tcm.length = le16(head + 2);
-+	if (tcm.length > TCM_PAYLOAD_MAX) {
-+		/* A queued oversized report can precede a command response after reset. */
-+		if (tcm.ready || tcm.code != 0x23) {
-+			return -90;
-+		}
-+		unsigned left = tcm.length;
-+		while (left) {
-+			unsigned size = left > TCM_PAYLOAD_MAX ? TCM_PAYLOAD_MAX : left;
-+			tcm.stage = "continued";
-+			tcm.detail = 0;
-+			rc = ts_i2c_read(body, size + 2 + (size == left ? 5 : 0));
-+			if (rc) {
-+				return rc;
-+			}
-+			tcm.detail = le32(body);
-+			if (body[0] != 0xa5 || body[1] != 3) {
-+				return -71;
-+			}
-+			if (size == left && body[size + 2] != 0x5a) {
-+				tcm.stage = "padding";
-+				tcm.detail = body[size + 2];
-+				return -71;
-+			}
-+			left -= size;
-+		}
-+		return 0;
-+	}
-+	if (!tcm.length) {
-+		return 0;
-+	}
-+	/* The continued read repeats a5 03, then payload, 0x5a, optional CRC/RC, 0x5a. */
-+	tcm.stage = "continued";
-+	tcm.detail = 0;
-+	rc = ts_i2c_read(body, tcm.length + 7u);
-+	if (rc) {
-+		return rc;
-+	}
-+	tcm.detail = le32(body);
-+	if (body[0] != 0xa5 || body[1] != 3) {
-+		return -71;
-+	}
-+	if (body[tcm.length + 2] != 0x5a) {
-+		tcm.stage = "padding";
-+		tcm.detail = body[tcm.length + 2];
-+		return -71;
-+	}
-+	if (tcm.code == 0x10) {
-+		tcm.crc = le16(body + tcm.length + 3) != 0x5a5a;
-+	}
-+	memcpy(tcm.payload, body + 2, tcm.length);
-+	return 0;
-+}
-+
-+static int
-+command(uint8_t cmd, const uint8_t *data, unsigned length)
-+{
-+	static uint8_t packet[TCM_PAYLOAD_MAX + 5];
-+	int rc;
-+
-+	tcm.command = cmd;
-+	tcm.stage = "write";
-+	tcm.detail = length;
-+	if (tcm.version == 2) {
-+		rc = request_v2(cmd, data, length);
- 	} else {
+-	} else {
 -		/* XO parent 0, HID divider 1 => 19.2 MHz. No PLL or voltage change. */
 -		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;
 -		touch_wr(st.gcc, b->rcg + 4u, cfg);
@@ -853,13 +675,71 @@
 -			for (unsigned j = 0; j < 5000 && !(irq & SE_DONE); ++j) {
 -				delay(1);
 -				irq = touch_irq();
--			}
++			printf("SWEET TOUCH: PDT p%u fn %#x q=%#x c=%#x ctl=%#x dat=%#x\n",
++			    page, d[5], d[0], d[1], d[2], d[3]);
++			if (d[5] == 0x01) {
++				rmi_f01.page = (uint8_t)page;
++				rmi_f01.query = d[0];
++				rmi_f01.cmd = d[1];
++				rmi_f01.ctrl = d[2];
++				rmi_f01.data = d[3];
++				rmi_have_f01 = true;
++			} else if (d[5] == 0x12) {
++				rmi_f12.page = (uint8_t)page;
++				rmi_f12.query = d[0];
++				rmi_f12.cmd = d[1];
++				rmi_f12.ctrl = d[2];
++				rmi_f12.data = d[3];
++				rmi_have_f12 = true;
+ 			}
 -			if ((irq & SE_DONE) && !(touch_rd(st.se, SE_STATUS) & 1u) &&
 -			    !(touch_rd(st.se, SE_TX_COUNT) & 0xfffffffu) &&
 -			    !(touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu)) {
 -				touch_wr(st.se, SE_IRQ_CLR, irq);
 -				return err;
--			}
++		}
++	}
++	if (!rmi_have_f01 || !rmi_have_f12) {
++		printf("SWEET TOUCH: RMI4 functions missing (f01=%d f12=%d)\n",
++		    (int)rmi_have_f01, (int)rmi_have_f12);
++		return -6;
++	}
++	printf("SWEET TOUCH: RMI4 f01 p%u q=%#x ctl=%#x dat=%#x, f12 p%u q=%#x ctl=%#x dat=%#x\n",
++	    rmi_f01.page, rmi_f01.query, rmi_f01.ctrl, rmi_f01.data,
++	    rmi_f12.page, rmi_f12.query, rmi_f12.ctrl, rmi_f12.data);
++	return 0;
++}
++
++static int
++rmi_f12_map(unsigned which)
++{
++	/* which 0: control presence (query +4/+5), 1: data presence (+7/+8) */
++	uint8_t size = 0, bits[16];
++	uint8_t qoff = which ? 7u : 4u;
++	uint8_t boff = which ? 8u : 5u;
++	uint8_t *map = which ? rmi_data_map : rmi_ctrl_map;
++	unsigned *count = which ? &rmi_data_count : &rmi_ctrl_count;
++	uint8_t base = which ? rmi_f12.data : rmi_f12.ctrl;
++
++	int err = rmi_read(rmi_f12.page, (uint8_t)(rmi_f12.query + qoff), &size, 1);
++	if (err) {
++		return err;
++	}
++	if (size < 1 || size > (int)sizeof bits) {
++		printf("SWEET TOUCH: RMI4 F12 %s presence size %u not usable\n",
++		    which ? "data" : "ctrl", size);
++		return -6;
++	}
++	err = rmi_read(rmi_f12.page, (uint8_t)(rmi_f12.query + boff), bits, size);
++	if (err) {
++		return err;
++	}
++	unsigned off = 0;
++	for (unsigned i = 0; i < (unsigned)(size - 1) * 8u; ++i) {
++		if (bits[(i / 8u) + 1u] & (1u << (i % 8u))) {
++			if (i < sizeof rmi_ctrl_map) {
++				map[i] = (uint8_t)(base + off);
+ 			}
 -			break;
 -		}
 -		if (nt && !st.sent && (irq & SE_TX_WM_IRQ)) {
@@ -1027,9 +907,26 @@
 -	if (n) {
 -		err = touch_read(0x5d, GOODIX_EVENT_REG + GOODIX_HEAD_LEN, true,
 -		    buf + GOODIX_HEAD_LEN, n * GOODIX_POINT_LEN + 2u);
--		if (err) {
--			return err;
--		}
++			off++;
++		}
++	}
++	*count = off;
++	printf("SWEET TOUCH: RMI4 F12 %s map %u registers (presence %u bytes, base %#x)\n",
++	    which ? "data" : "ctrl", off, size, base);
++	return 0;
++}
++
++static int
++rmi_read_config(void)
++{
++	uint8_t c23[2] = {0, 0}, c8[4] = {0, 0, 0, 0};
++	int err;
++
++	if (rmi_ctrl_count > 23) {
++		err = rmi_read(rmi_f12.page, rmi_ctrl_map[23], c23, sizeof c23);
+ 		if (err) {
+ 			return err;
+ 		}
 -		if (!touch_checksum(buf + GOODIX_HEAD_LEN, n * GOODIX_POINT_LEN + 2u)) {
 -			(void)touch_goodix_ack();
 -			return EIO;
@@ -1100,161 +997,25 @@
 -		return EIO;
 -	}
 -	touch_report(mask, x, y);
-+		if (length > TCM_PAYLOAD_MAX || (length && !data) ||
-+		    (tcm.max_write && length + 3 + 2 * tcm.crc > tcm.max_write)) {
-+			return -90;
++		rmi_object_report = c23[0];
++		rmi_max_fingers = c23[1];
++		if (rmi_max_fingers == 0 || rmi_max_fingers > RMI_MAX_FINGERS) {
++			rmi_max_fingers = RMI_MAX_FINGERS;
 +		}
-+		packet[0] = cmd;
-+		packet[1] = (uint8_t)length;
-+		packet[2] = (uint8_t)(length >> 8);
-+		if (length) {
-+			memcpy(packet + 3, data, length);
++		printf("SWEET TOUCH: RMI4 object_report=%#x max_fingers=%u\n",
++		    rmi_object_report, rmi_max_fingers);
++	}
++	if (rmi_ctrl_count > 8) {
++		err = rmi_read(rmi_f12.page, rmi_ctrl_map[8], c8, sizeof c8);
++		if (err) {
++			return err;
 +		}
-+		unsigned size = length + 3;
-+		if (tcm.crc) {
-+			uint16_t crc = crc16(packet, size);
-+			packet[size++] = (uint8_t)crc;
-+			packet[size++] = (uint8_t)(crc >> 8);
++		if (rmi_le16(c8) && rmi_le16(c8 + 2)) {
++			rmi_max_x = rmi_le16(c8);
++			rmi_max_y = rmi_le16(c8 + 2);
 +		}
-+		rc = ts_i2c_write(packet, size);
++		printf("SWEET TOUCH: RMI4 sensor max %ux%u\n", rmi_max_x, rmi_max_y);
 +	}
-+	if (rc) {
-+		return rc;
-+	}
-+	for (unsigned n = 0; n < 300; ++n) {
-+		if (tcm.version != 2 || n) {
-+			ts_wait(10);
-+			rc = message();
-+			if (rc) {
-+				return rc;
-+			}
-+		}
-+		if (tcm.code == 1 || (cmd == 2 && tcm.code == 0x10)) {
-+			return 0;
-+		}
-+		if (tcm.code == 0x10) {
-+			tcm.stage = "restart";
-+			return -104;
-+		}
-+		if (tcm.code >= 0xfe || (tcm.code && tcm.code < 0x10 && tcm.code != 4 && tcm.code != 7)) {
-+			tcm.stage = "reply";
-+			tcm.detail = tcm.code;
-+			return -5;
-+		}
-+	}
-+	tcm.stage = "timeout";
-+	return -110;
-+}
-+
-+static void
-+tcm_fail(int rc)
-+{
-+	printf("SWEET TOUCH: TouchComm v%u cmd %#x failed at \"%s\" rc=%d detail=%#x code=%#x len=%u i2c-errors=%u\n",
-+	    tcm.version, tcm.command, tcm.stage ? tcm.stage : "?", rc, tcm.detail, tcm.code,
-+	    tcm.length, ts_i2c_errors);
-+}
-+
-+/*
-+ * Identify, application info, then the touch report format. Returns 0 when
-+ * touch reports (0x11) are enabled in the format tcm_decode() expects.
-+ */
-+static int
-+tcm_start(void)
-+{
-+	int rc;
-+
-+	memset(&tcm, 0, sizeof tcm);
-+	rc = message();
-+	if (rc) {
-+		return rc;
-+	}
-+	if (tcm.code != 0x10) {
-+		rc = command(2, NULL, 0);           /* IDENTIFY */
-+		if (rc) {
-+			return rc;
-+		}
-+	}
-+	tcm.stage = "identify";
-+	tcm.detail = tcm.length;
-+	if (tcm.length < 24) {
-+		return -71;
-+	}
-+	char part[17];
-+	memcpy(part, tcm.payload + 2, 16);
-+	part[16] = 0;
-+	for (unsigned i = 0; i < 16; ++i) {
-+		if (part[i] && (part[i] < 0x20 || part[i] > 0x7e)) {
-+			part[i] = '?';
-+		}
-+	}
-+	tcm.mode = tcm.payload[1];
-+	tcm.max_write = le16(tcm.payload + 22);
-+	if (tcm.version == 2 && tcm.length >= 26) {
-+		tcm.max_read = le16(tcm.payload + 24);
-+	}
-+	printf("SWEET TOUCH: TouchComm v%u identify: proto %u mode %u part \"%s\" build %u max-write %u max-read %u crc %u\n",
-+	    tcm.version, tcm.payload[0], tcm.mode, part,
-+	    tcm.length >= 22 ? (unsigned)le32(tcm.payload + 18) : 0u, tcm.max_write, tcm.max_read, tcm.crc);
-+	tcm.detail = tcm.mode;
-+	if (tcm.mode != 1) {
-+		/* Bootloader or another mode: the firmware is left untouched. */
-+		printf("SWEET TOUCH: controller not in application mode (%u); touch withheld\n", tcm.mode);
-+		return -19;
-+	}
-+	rc = command(0x20, NULL, 0);                /* GET_APPLICATION_INFO */
-+	if (rc) {
-+		return rc;
-+	}
-+	tcm.stage = "app info";
-+	tcm.detail = tcm.length;
-+	if (tcm.length < 38) {
-+		return -71;
-+	}
-+	unsigned status = le16(tcm.payload + 2);
-+	tcm.config_size = le16(tcm.payload + 12);
-+	tcm.max_x = le16(tcm.payload + 32);
-+	tcm.max_y = le16(tcm.payload + 34);
-+	unsigned objects = le16(tcm.payload + 36);
-+	printf("SWEET TOUCH: app info status %u config %u max %ux%u objects %u\n",
-+	    status, tcm.config_size, tcm.max_x, tcm.max_y, objects);
-+	tcm.detail = status;
-+	if (status) {
-+		return -71;
-+	}
-+	tcm.stage = "limits";
-+	tcm.detail = (uint32_t)tcm.config_size << 16 | objects;
-+	if (!tcm.max_x || !tcm.max_y || !objects || tcm.config_size < sizeof tcm_format ||
-+	    tcm.config_size > TCM_PAYLOAD_MAX) {
-+		return -71;
-+	}
-+	uint8_t report = 0x11;
-+	rc = command(6, &report, 1);                /* DISABLE_REPORT touch */
-+	if (rc) {
-+		return rc;
-+	}
-+	/* The format lives in controller RAM only; a reset restores the default. */
-+	static uint8_t config[TCM_PAYLOAD_MAX];
-+	memset(config, 0, sizeof config);
-+	memcpy(config, tcm_format, sizeof tcm_format);
-+	rc = command(0x26, config, tcm.config_size);        /* SET_TOUCH_REPORT_CONFIG */
-+	if (rc) {
-+		return rc;
-+	}
-+	rc = command(0x25, NULL, 0);                /* GET_TOUCH_REPORT_CONFIG */
-+	if (rc) {
-+		return rc;
-+	}
-+	tcm.stage = "format";
-+	tcm.detail = tcm.length >= 4 ? le32(tcm.payload) : tcm.length;
-+	if (tcm.length < sizeof tcm_format || memcmp(tcm.payload, tcm_format, sizeof tcm_format)) {
-+		return -71;
-+	}
-+	report = 0x11;
-+	rc = command(5, &report, 1);                /* ENABLE_REPORT touch */
-+	if (rc) {
-+		return rc;
-+	}
-+	tcm.ready = 1;
  	return 0;
  }
  
@@ -1284,30 +1045,163 @@
 -	for (unsigned i = 0; i < n; ++i) {
 -		const uint8_t *p = buf + 2u + i * GOODIX_POINT_LEN;
 -		if (p[0] & 0x80u) {
-+struct tcm_contact { uint16_t x, y; uint8_t active; };
-+
-+/* Object count, then per object: index, classification, x, y (16-bit LE). */
 +static int
-+tcm_decode(const uint8_t *p, size_t length, struct tcm_contact *out)
++rmi_start(void)
 +{
-+	if (!length || p[0] > TCM_CONTACTS || length != 1u + 6u * p[0]) {
-+		return -71;
++	uint8_t st[2] = {0, 0}, val = 0;
++	int err;
++
++	err = rmi_discover();
++	if (err) {
++		return err;
 +	}
-+	uint16_t seen = 0;
-+	memset(out, 0, sizeof(*out) * TCM_CONTACTS);
-+	for (unsigned n = 0; n < p[0]; ++n) {
-+		const uint8_t *c = p + 1 + n * 6;
-+		unsigned id = c[0];
-+		if (id >= TCM_CONTACTS || (seen & (1u << id))) {
-+			return -71;
++	err = rmi_f12_map(0);
++	if (err) {
++		return err;
++	}
++	err = rmi_f12_map(1);
++	if (err) {
++		return err;
++	}
++	if (rmi_data_count <= 15 || rmi_ctrl_count <= 20) {
++		printf("SWEET TOUCH: RMI4 F12 map too small (ctrl=%u data=%u); touch withheld\n",
++		    rmi_ctrl_count, rmi_data_count);
++		return -6;
++	}
++	err = rmi_read_config();
++	if (err) {
++		return err;
++	}
++
++	/* device status (F01 data[0..1]): 0x81 = unconfigured after reset. */
++	err = rmi_read(rmi_f01.page, (uint8_t)(rmi_f01.data + 0), st, sizeof st);
++	if (err) {
++		return err;
++	}
++	printf("SWEET TOUCH: RMI4 F01 status device=%#x irq=%#x\n", st[0], st[1]);
++	if (st[0] == 0x81) {
++		val = 0x80;	/* set configured */
++		err = rmi_write(rmi_f01.page, (uint8_t)(rmi_f01.ctrl + 0), &val, 1);
++		if (err) {
++			return err;
 +		}
-+		seen |= (uint16_t)(1u << id);
-+		uint16_t x = le16(c + 2), y = le16(c + 4);
-+		if (x > tcm.max_x || y > tcm.max_y) {
-+			return -71;
++		err = rmi_read(rmi_f01.page, (uint8_t)(rmi_f01.data + 0), st, sizeof st);
++		if (err) {
++			return err;
 +		}
-+		/* Finger and glove are contacts; palms never become fingers. */
-+		if (c[1] != 1 && c[1] != 2) {
++		printf("SWEET TOUCH: RMI4 set configured -> device status %#x\n", st[0]);
++	}
++
++	/* interrupt enable: ABS0 (bit2) | CUSTOM (bit5), LG s3707_irq_enable(). */
++	err = rmi_read(rmi_f01.page, (uint8_t)(rmi_f01.ctrl + 1), &val, 1);
++	if (err) {
++		return err;
++	}
++	uint8_t newval = (uint8_t)(val | 0x04u | 0x20u);
++	err = rmi_write(rmi_f01.page, (uint8_t)(rmi_f01.ctrl + 1), &newval, 1);
++	if (err) {
++		return err;
++	}
++	printf("SWEET TOUCH: RMI4 interrupt enable %#x -> %#x\n", val, newval);
++
++	/* finger report enable: F12 ctrl[20], 3 bytes, byte 2 bit 1. */
++	{
++		uint8_t fr[3] = {0, 0, 0};
++		err = rmi_read(rmi_f12.page, rmi_ctrl_map[20], fr, sizeof fr);
++		if (err) {
++			return err;
++		}
++		fr[2] |= 0x02u;
++		err = rmi_write(rmi_f12.page, rmi_ctrl_map[20], fr, sizeof fr);
++		if (err) {
++			return err;
++		}
++		printf("SWEET TOUCH: RMI4 finger report %#x %#x %#x\n", fr[0], fr[1], fr[2]);
++	}
++	return 0;
++}
++
++struct rmi_finger {
++	uint8_t type, x_lsb, x_msb, y_lsb, y_msb, z, wx, wy;
++} __attribute__((packed));
++
++static void
++ts_pins(const char *when)
++{
++	printf("SWEET TOUCH: pins %s rst=%#x/%#x pwr59=%#x/%#x pwr152=%#x/%#x irq=%#x/%#x bus=%#x/%#x\n", when,
++	    ts_gpio_rd(TS_PIN_RESET), ts_gpio_io_rd(TS_PIN_RESET),
++	    ts_gpio_rd(TS_PIN_PWR_A), ts_gpio_io_rd(TS_PIN_PWR_A),
++	    ts_gpio_rd(TS_PIN_PWR_B), ts_gpio_io_rd(TS_PIN_PWR_B),
++	    ts_gpio_rd(TS_PIN_IRQ), ts_gpio_io_rd(TS_PIN_IRQ),
++	    ts_gpio_io_rd(TS_PIN_I2C_A), ts_gpio_io_rd(TS_PIN_I2C_B));
++}
++
++static void
++ts_map(unsigned raw_x, unsigned raw_y, int *px, int *py)
++{
++	unsigned x = raw_x, y = raw_y, mx = rmi_max_x, my = rmi_max_y;
++	if (ts_flip & 4u) {
++		unsigned t = x; x = y; y = t;
++		t = mx; mx = my; my = t;
++	}
++	if (ts_flip & 1u) {
++		x = mx - x;
++	}
++	if (ts_flip & 2u) {
++		y = my - y;
++	}
++	*px = (int)((uint64_t)x * (V50_TOUCH_SPACE_W - 1) / mx);
++	*py = (int)((uint64_t)y * (V50_TOUCH_SPACE_H - 1) / my);
++}
++
++static void
++ts_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	unsigned delay_s = 20;
++	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
++	(void)PE_parse_boot_argn("sweettouchflip", &ts_flip, sizeof(ts_flip));
++	printf("SWEET TOUCH: RMI4 (S3707) driver starting in %u s (flip %#x)\n", delay_s, ts_flip);
++	ts_wait(delay_s * 1000u);
++
++	ts_tiles[TS_TILE_WEST] = ml_io_map(V50_TLMM_BASE + 0x00100000u, 0x100000);
++	ts_tiles[TS_TILE_EAST] = ml_io_map(V50_TLMM_BASE + 0x00500000u, 0x100000);
++	ts_tiles[TS_TILE_NORTH] = ml_io_map(V50_TLMM_BASE + 0x00900000u, 0x100000);
++	ts_tiles[TS_TILE_SOUTH] = ml_io_map(V50_TLMM_BASE + 0x00d00000u, 0x100000);
++	if (!ts_tiles[0] || !ts_tiles[1] || !ts_tiles[2] || !ts_tiles[3]) {
++		printf("SWEET TOUCH: TLMM mapping failed\n");
++		goto out;
++	}
++	ts_pins("before");
++
++	/* LG PEP D0: gpio59, gpio152 high; then reset. Bus released, ATTN input pull-up. */
++	bb_level(TS_PIN_I2C_A, false);
++	bb_level(TS_PIN_I2C_B, false);
++	ts_gpio(TS_PIN_IRQ, 0, 3, 3, false, false);
++	ts_gpio(TS_PIN_RESET, 0, 0, 3, true, false);    /* reset asserted */
++	ts_gpio(TS_PIN_PWR_A, 0, 3, 3, true, true);
++	ts_wait(1);
++	ts_gpio(TS_PIN_PWR_B, 0, 3, 3, true, true);
++	ts_wait(20);
++	ts_gpio(TS_PIN_RESET, 0, 0, 3, true, true);     /* reset released */
++	ts_wait(200);
++	bb_recover();
++	ts_pins("after");
++
++	int rc = -1;
++	for (unsigned attempt = 0; attempt < 2 && rc; ++attempt) {
++		rc = rmi_start();
++		if (rc && attempt == 0) {
++			/* Nothing acknowledged 0x20: the device tree does not say which pin is SDA. */
++			printf("SWEET TOUCH: RMI4 startup failed (rc=%d) with sda=%u scl=%u; retry\n",
++			    rc, bb_sda_pin, bb_scl_pin);
++			unsigned t = bb_sda_pin;
++			bb_sda_pin = bb_scl_pin;
++			bb_scl_pin = t;
++			rmi_page = -1;
++			bb_level(TS_PIN_I2C_A, false);
++			bb_level(TS_PIN_I2C_B, false);
++			bb_recover();
++			ts_wait(50);
  			continue;
  		}
 -		unsigned id = p[0] & 15u;
@@ -1327,13 +1221,9 @@
 -		y[id] = (int)py;
 -	}
 -	*maskp = mask;
-+		out[id].active = 1;
-+		out[id].x = x;
-+		out[id].y = y;
-+	}
- 	return 0;
- }
- 
+-	return 0;
+-}
+-
 -static int
 -touch_nor_write(uint16_t reg, uint8_t val)
 -{
@@ -1384,7 +1274,42 @@
 -			line[0] = '\0';
 -			for (unsigned j = 0; j < len; ++j) {
 -				(void)snprintf(line + j * 3u, 4, "%02x ", v[off + j]);
--			}
++		break;
++	}
++	if (rc) {
++		printf("SWEET TOUCH: RMI4 startup failed rc=%d; touch stopped\n", rc);
++		ts_pins("failed");
++		goto out;
++	}
++	printf("SWEET TOUCH: RMI4 ready (sda=%u scl=%u), max %ux%u, polling\n",
++	    bb_sda_pin, bb_scl_pin, rmi_max_x, rmi_max_y);
++
++	unsigned errors = 0, ticks = 0;
++	unsigned prev_mask = 0;
++	int prev_x[RMI_MAX_FINGERS], prev_y[RMI_MAX_FINGERS];
++	memset(prev_x, 0, sizeof prev_x);
++	memset(prev_y, 0, sizeof prev_y);
++	for (;;) {
++		uint8_t st[2] = {0, 0};
++		uint8_t att[2] = {0, 0};
++		unsigned mask = 0;
++		int cur_x[RMI_MAX_FINGERS], cur_y[RMI_MAX_FINGERS];
++		memset(cur_x, 0, sizeof cur_x);
++		memset(cur_y, 0, sizeof cur_y);
++
++		rc = rmi_read(rmi_f01.page, (uint8_t)(rmi_f01.data + 0), st, sizeof st);
++		if (rc == 0) {
++			rc = rmi_read(rmi_f12.page, rmi_data_map[15], att, sizeof att);
++		}
++		if (rc == 0 && (att[0] | att[1])) {
++			unsigned cnt = 0;
++			for (unsigned i = RMI_MAX_FINGERS; i > 0; --i) {
++				unsigned bit = i - 1u;
++				if (att[bit / 8u] & (1u << (bit % 8u))) {
++					cnt = i;
++					break;
++				}
+ 			}
 -			printf("SWEET TOUCH: probe raw %#x: %s\n", NOR_VERSION_REG + off, line);
 -		}
 -		for (unsigned i = 0; i < sizeof(v); ++i) {
@@ -1603,79 +1528,7 @@
 -	 * Start late (boot-arg sweettouchdelay, seconds): if the bus access
 -	 * below hangs the SoC, the persistent log and the GUI got there first.
 -	 */
-+/* ---- driver thread ---- */
-+
-+static struct tcm_contact ts_now[TCM_CONTACTS], ts_prev[TCM_CONTACTS];
-+static int ts_px[TCM_CONTACTS], ts_py[TCM_CONTACTS];
-+static unsigned ts_flip;        /* boot-arg sweettouchflip: 1 = mirror x, 2 = mirror y, 4 = swap x/y */
-+static unsigned ts_events;
-+
-+static void
-+ts_map(const struct tcm_contact *c, int *px, int *py)
-+{
-+	unsigned x = c->x, y = c->y, mx = tcm.max_x, my = tcm.max_y;
-+	if (ts_flip & 4u) {
-+		unsigned t = x; x = y; y = t;
-+		t = mx; mx = my; my = t;
-+	}
-+	if (ts_flip & 1u) {
-+		x = mx - x;
-+	}
-+	if (ts_flip & 2u) {
-+		y = my - y;
-+	}
-+	*px = (int)((uint64_t)x * (V50_TOUCH_SPACE_W - 1) / mx);
-+	*py = (int)((uint64_t)y * (V50_TOUCH_SPACE_H - 1) / my);
-+}
-+
-+static void
-+ts_report(void)
-+{
-+	static unsigned moves;
-+	for (unsigned id = 0; id < TCM_CONTACTS; ++id) {
-+		if (ts_now[id].active) {
-+			int x, y;
-+			ts_map(&ts_now[id], &x, &y);
-+			ts_px[id] = x;
-+			ts_py[id] = y;
-+			ts_events++;
-+			if (!ts_prev[id].active || (++moves % 25u) == 0) {
-+				printf("SWEET TOUCH: f%u %s raw %u,%u -> %d,%d\n", id,
-+				    ts_prev[id].active ? "move" : "down", ts_now[id].x, ts_now[id].y, x, y);
-+			}
-+			sweet_hid_touch((int)id, 1, x, y);
-+		} else if (ts_prev[id].active) {
-+			ts_events++;
-+			printf("SWEET TOUCH: f%u up %d,%d\n", id, ts_px[id], ts_py[id]);
-+			sweet_hid_touch((int)id, 0, ts_px[id], ts_py[id]);
-+		}
-+		ts_prev[id] = ts_now[id];
-+	}
-+}
-+
-+static void
-+ts_release_all(void)
-+{
-+	memset(ts_now, 0, sizeof ts_now);
-+	ts_report();
-+}
-+
-+static void
-+ts_pins(const char *when)
-+{
-+	printf("SWEET TOUCH: pins %s rst=%#x/%#x pwr59=%#x/%#x pwr152=%#x/%#x irq=%#x/%#x bus=%#x/%#x\n", when,
-+	    ts_gpio_rd(TS_PIN_RESET), ts_gpio_io_rd(TS_PIN_RESET),
-+	    ts_gpio_rd(TS_PIN_PWR_A), ts_gpio_io_rd(TS_PIN_PWR_A),
-+	    ts_gpio_rd(TS_PIN_PWR_B), ts_gpio_io_rd(TS_PIN_PWR_B),
-+	    ts_gpio_rd(TS_PIN_IRQ), ts_gpio_io_rd(TS_PIN_IRQ),
-+	    ts_gpio_io_rd(TS_PIN_I2C_A), ts_gpio_io_rd(TS_PIN_I2C_B));
-+}
-+
-+static void
-+ts_thread(void *arg __unused, wait_result_t wr __unused)
-+{
-+	unsigned delay_s = 20;
- 	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
+-	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
 -	printf("SWEET TOUCH: board %s, starting in %u s\n", st.b->name, delay_s);
 -	touch_wait(delay_s * 1000u);
 -	printf("SWEET TOUCH: mapping GCC/TLMM/SE\n");
@@ -1684,56 +1537,11 @@
 -	st.se = ml_io_map(st.b->se_pa, 0x4000);
 -	if (!st.gcc || !st.gpio || !st.se) {
 -		printf("SWEET TOUCH: MMIO mapping failed\n");
-+	(void)PE_parse_boot_argn("sweettouchflip", &ts_flip, sizeof(ts_flip));
-+	printf("SWEET TOUCH: TouchComm driver starting in %u s (flip %#x)\n", delay_s, ts_flip);
-+	ts_wait(delay_s * 1000u);
-+
-+	ts_tiles[TS_TILE_WEST] = ml_io_map(V50_TLMM_BASE + 0x00100000u, 0x100000);
-+	ts_tiles[TS_TILE_EAST] = ml_io_map(V50_TLMM_BASE + 0x00500000u, 0x100000);
-+	ts_tiles[TS_TILE_NORTH] = ml_io_map(V50_TLMM_BASE + 0x00900000u, 0x100000);
-+	ts_tiles[TS_TILE_SOUTH] = ml_io_map(V50_TLMM_BASE + 0x00d00000u, 0x100000);
-+	if (!ts_tiles[0] || !ts_tiles[1] || !ts_tiles[2] || !ts_tiles[3]) {
-+		printf("SWEET TOUCH: TLMM mapping failed\n");
- 		goto out;
- 	}
+-		goto out;
+-	}
 -	if (!touch_clocks() || !touch_se_init()) {
-+	ts_pins("before");
-+
-+	/* LG PEP D0: gpio59, gpio152 high; then reset. Bus released, ATTN input pull-up. */
-+	bb_level(TS_PIN_I2C_A, false);
-+	bb_level(TS_PIN_I2C_B, false);
-+	ts_gpio(TS_PIN_IRQ, 0, 3, 3, false, false);
-+	ts_gpio(TS_PIN_RESET, 0, 0, 3, true, false);    /* reset asserted */
-+	ts_gpio(TS_PIN_PWR_A, 0, 3, 3, true, true);
-+	ts_wait(1);
-+	ts_gpio(TS_PIN_PWR_B, 0, 3, 3, true, true);
-+	ts_wait(20);
-+	ts_gpio(TS_PIN_RESET, 0, 0, 3, true, true);     /* reset released */
-+	ts_wait(200);
-+	bb_recover();
-+	ts_pins("after");
-+
-+	int rc = -1;
-+	for (unsigned attempt = 0; attempt < 2 && rc; ++attempt) {
-+		rc = tcm_start();
-+		if (rc == ENXIO && tcm.version == 0 && attempt == 0) {
-+			/* Nothing acknowledged 0x20: the device tree does not say which pin is SDA. */
-+			printf("SWEET TOUCH: no ack with sda=%u scl=%u; swapping\n", bb_sda_pin, bb_scl_pin);
-+			unsigned t = bb_sda_pin;
-+			bb_sda_pin = bb_scl_pin;
-+			bb_scl_pin = t;
-+			bb_level(TS_PIN_I2C_A, false);
-+			bb_level(TS_PIN_I2C_B, false);
-+			bb_recover();
-+			continue;
-+		}
-+		break;
-+	}
-+	if (rc) {
-+		tcm_fail(rc);
-+		ts_pins("failed");
- 		goto out;
- 	}
+-		goto out;
+-	}
 -	if (!(st.b == &touch_boards[TOUCH_BOARD_RAPHAEL] ? touch_raphael_start() :
 -	    touch_sweet_start())) {
 -		goto out;
@@ -1746,66 +1554,71 @@
 -			int err = st.kind == TOUCH_GOODIX ? touch_goodix() :
 -			    st.kind == TOUCH_GOODIX_NOR ? touch_goodix_nor() : touch_focaltech();
 -			if (err) {
-+	printf("SWEET TOUCH: TouchComm ready (sda=%u scl=%u), max %ux%u, polling\n",
-+	    bb_sda_pin, bb_scl_pin, tcm.max_x, tcm.max_y);
-+
-+	unsigned errors = 0, ticks = 0, attn_low = 0, reports = 0;
-+	for (;;) {
-+		bool attn = (ts_gpio_io_rd(TS_PIN_IRQ) & 1u) == 0;
-+		attn_low += attn;
-+		/* ATTN low means a report is waiting; every 10th tick reads anyway. */
-+		if (attn || (ticks % 10u) == 0) {
-+			if (tcm.version == 2) {
-+				tcm.command = 0x0a;
-+			}
-+			rc = message();
-+			if (rc == 0 && tcm.code == 0x10) {
-+				printf("SWEET TOUCH: controller restarted; touch stopped\n");
-+				ts_release_all();
-+				goto out;
-+			}
-+			if (rc == 0 && tcm.code == 0x11) {
-+				rc = tcm_decode(tcm.payload, tcm.length, ts_now);
-+				if (rc == 0) {
-+					reports++;
-+					ts_report();
-+				} else {
-+					tcm.stage = "contacts";
-+					tcm.detail = tcm.length;
-+				}
-+			}
-+			if (rc) {
- 				if ((errors++ % 100u) == 0) {
+-				if ((errors++ % 100u) == 0) {
 -					printf("SWEET TOUCH: report err=%d irq=%#x\n", err, st.irq_status);
-+					tcm_fail(rc);
++			if (cnt > 0) {
++				struct rmi_finger f[RMI_MAX_FINGERS];
++				rc = rmi_read(rmi_f12.page, rmi_data_map[1], f, cnt * RMI_FINGER_SIZE);
++				if (rc == 0) {
++					for (unsigned i = 0; i < cnt; ++i) {
++						if (f[i].type != 1u) {
++							continue;
++						}
++						unsigned raw_x = (unsigned)f[i].x_lsb | ((unsigned)f[i].x_msb << 8);
++						unsigned raw_y = (unsigned)f[i].y_lsb | ((unsigned)f[i].y_msb << 8);
++						ts_map(raw_x, raw_y, &cur_x[i], &cur_y[i]);
++						mask |= (1u << i);
++					}
  				}
 -				if (errors == 10) {
 -					touch_report(0, st.x, st.y); /* release after persistent bad reads */
--				}
++			}
++		}
++		if (rc) {
++			if ((errors++ % 100u) == 0) {
++				printf("SWEET TOUCH: RMI4 read error rc=%d (i2c-errors=%u)\n", rc, ts_i2c_errors);
++			}
++			rmi_page = -1;
++			ts_wait(50);
++			continue;
++		}
++		errors = 0;
++		for (unsigned i = 0; i < RMI_MAX_FINGERS; ++i) {
++			if (mask & (1u << i)) {
++				ts_events++;
++				if (!(prev_mask & (1u << i)) || (ts_events % 25u) == 0) {
++					printf("SWEET TOUCH: f%u %s raw -> %d,%d\n", i,
++					    (prev_mask & (1u << i)) ? "move" : "down", cur_x[i], cur_y[i]);
+ 				}
 -				if (st.kind == TOUCH_GOODIX_NOR && errors == 20) {
 -					/* An IC reset (ESD, watchdog) turns doze back on. */
 -					(void)touch_nor_doze_off();
-+				if (errors == 10u) {
-+					ts_release_all();
-+					bb_recover();
- 				}
- 			} else {
- 				errors = 0;
+-				}
+-			} else {
+-				errors = 0;
++				sweet_hid_touch((int)i, 1, cur_x[i], cur_y[i]);
++				prev_x[i] = cur_x[i];
++				prev_y[i] = cur_y[i];
++			} else if (prev_mask & (1u << i)) {
++				ts_events++;
++				printf("SWEET TOUCH: f%u up %d,%d\n", i, prev_x[i], prev_y[i]);
++				sweet_hid_touch((int)i, 0, prev_x[i], prev_y[i]);
  			}
  		}
 -		touch_wait(10);
 -	}
 -	touch_report(0, st.x, st.y);
-+		if ((++ticks % 1000u) == 0u) {  /* every 10 s */
-+			printf("SWEET TOUCH: state reports=%u events=%u attn-low=%u i2c-errors=%u\n",
-+			    reports, ts_events, attn_low, ts_i2c_errors);
++		prev_mask = mask;
++		if ((++ticks % 1000u) == 0u) {
++			printf("SWEET TOUCH: RMI4 state reports=%u events=%u i2c-errors=%u attn=%#x\n",
++			    ts_reports, ts_events, ts_i2c_errors, prev_mask);
 +		}
 +		ts_wait(10);
 +	}
  out:
  	(void)thread_terminate(current_thread());
  	thread_block(THREAD_CONTINUE_NULL);
-@@ -946,26 +939,20 @@
+@@ -946,26 +747,20 @@
  void
  sweet_touch_init(void)
  {
