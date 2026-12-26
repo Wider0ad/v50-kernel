@@ -1,5 +1,7 @@
-﻿name: ping
-on: workflow_dispatch
+name: ping
+on:
+  push:
+  workflow_dispatch:
 jobs:
   ubuntu:
     runs-on: ubuntu-latest
