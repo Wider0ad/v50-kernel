@@ -228,7 +228,7 @@
  {
  	uint32_t v = *(volatile uint32_t *)(base + off);
  	__asm__ volatile("dmb oshld" ::: "memory");
-@@ -165,779 +97,648 @@
+@@ -165,779 +97,681 @@
  }
  
  static void
@@ -1055,6 +1055,39 @@
 +	if (err) {
 +		return err;
 +	}
++	/* diagnostic: dump the F01/F12 query blocks and raw control/data */
++	{
++		uint8_t q[48], c[16], d[24];
++		int e;
++		memset(q, 0, sizeof q);
++		e = rmi_read(rmi_f12.page, rmi_f12.query, q, 48);
++		printf("SWEET TOUCH: dump F12 query rc=%d", e);
++		for (unsigned i = 0; i < 48; ++i) {
++			printf(" %02x", q[i]);
++		}
++		printf("\n");
++		memset(q, 0, sizeof q);
++		e = rmi_read(rmi_f01.page, rmi_f01.query, q, 24);
++		printf("SWEET TOUCH: dump F01 query rc=%d", e);
++		for (unsigned i = 0; i < 24; ++i) {
++			printf(" %02x", q[i]);
++		}
++		printf("\n");
++		memset(c, 0, sizeof c);
++		e = rmi_read(rmi_f12.page, rmi_f12.ctrl, c, 16);
++		printf("SWEET TOUCH: dump F12 ctrl rc=%d", e);
++		for (unsigned i = 0; i < 16; ++i) {
++			printf(" %02x", c[i]);
++		}
++		printf("\n");
++		memset(d, 0, sizeof d);
++		e = rmi_read(rmi_f12.page, rmi_f12.data, d, 16);
++		printf("SWEET TOUCH: dump F12 data rc=%d", e);
++		for (unsigned i = 0; i < 16; ++i) {
++			printf(" %02x", d[i]);
++		}
++		printf("\n");
++	}
 +	err = rmi_f12_map(0);
 +	if (err) {
 +		return err;
@@ -1618,7 +1651,7 @@
  out:
  	(void)thread_terminate(current_thread());
  	thread_block(THREAD_CONTINUE_NULL);
-@@ -946,26 +747,20 @@
+@@ -946,26 +780,20 @@
  void
  sweet_touch_init(void)
  {
