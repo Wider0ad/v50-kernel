@@ -1,0 +1,11 @@
+﻿name: ping
+on: workflow_dispatch
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ubuntu-ok
+  mac:
+    runs-on: macos-15
+    steps:
+      - run: echo mac-ok
