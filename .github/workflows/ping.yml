@@ -1,0 +1,21 @@
+name: ping
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  mac13:
+    runs-on: macos-13
+    steps:
+      - run: echo mac13-ok
+  mac15:
+    runs-on: macos-15
+    steps:
+      - run: echo mac15-ok
+  mac15intel:
+    runs-on: macos-15-intel
+    steps:
+      - run: echo mac15intel-ok
+  mac26:
+    runs-on: macos-26
+    steps:
+      - run: echo mac26-ok
