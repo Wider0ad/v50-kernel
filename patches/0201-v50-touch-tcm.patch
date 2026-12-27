@@ -231,7 +231,7 @@
  {
  	uint32_t v = *(volatile uint32_t *)(base + off);
  	__asm__ volatile("dmb oshld" ::: "memory");
-@@ -165,779 +100,626 @@
+@@ -165,779 +100,663 @@
  }
  
  static void
@@ -1167,19 +1167,20 @@
 +static void
 +ts_map(unsigned raw_x, unsigned raw_y, int *px, int *py)
 +{
-+	unsigned x = raw_x, y = raw_y, mx = rmi_max_x, my = rmi_max_y;
++	unsigned x = raw_x, y = raw_y;
++	/* The canvas is displayed 1:1 in the top-left of the panel, so panel
++	 * coordinates map directly; clamp to the canvas. */
 +	if (ts_flip & 4u) {
 +		unsigned t = x; x = y; y = t;
-+		t = mx; mx = my; my = t;
 +	}
 +	if (ts_flip & 1u) {
-+		x = mx - x;
++		x = (V50_TOUCH_SPACE_W - 1u) - (x < V50_TOUCH_SPACE_W ? x : V50_TOUCH_SPACE_W - 1u);
 +	}
 +	if (ts_flip & 2u) {
-+		y = my - y;
++		y = (V50_TOUCH_SPACE_H - 1u) - (y < V50_TOUCH_SPACE_H ? y : V50_TOUCH_SPACE_H - 1u);
 +	}
-+	*px = (int)((uint64_t)x * (V50_TOUCH_SPACE_W - 1) / mx);
-+	*py = (int)((uint64_t)y * (V50_TOUCH_SPACE_H - 1) / my);
++	*px = (int)(x < V50_TOUCH_SPACE_W ? x : V50_TOUCH_SPACE_W - 1u);
++	*py = (int)(y < V50_TOUCH_SPACE_H ? y : V50_TOUCH_SPACE_H - 1u);
 +}
 +
 +static void
@@ -1223,10 +1224,17 @@
 +	printf("SWEET TOUCH: RMI4 ready (sda=%u scl=%u), max %ux%u\n",
 +	    bb_sda_pin, bb_scl_pin, rmi_max_x, rmi_max_y);
 +
-+	/* Diagnostic: poll the whole F12 data area bytewise and log changes. */
++	/* Touch-position verification: poll the F12 data area bytewise, log
++	 * changes with raw bytes, dump data+ctrl areas on the first touches,
++	 * and report finger objects through SweetHID using the LG field layout
++	 * (x = [1]|[2]<<8, y = [3]|[4]<<8, type 1 = finger). */
 +	uint8_t prev[13];
 +	memset(prev, 0xff, sizeof prev);
-+	unsigned changes = 0, ticks = 0, errors = 0;
++	unsigned changes = 0, ticks = 0, errors = 0, wide_left = 10;
++	unsigned prev_mask = 0;
++	int prev_x[RMI_MAX_FINGERS], prev_y[RMI_MAX_FINGERS];
++	memset(prev_x, 0, sizeof prev_x);
++	memset(prev_y, 0, sizeof prev_y);
 +	for (;;) {
 +		uint8_t d[13];
 +		rc = 0;
@@ -1316,11 +1324,14 @@
 +		if (memcmp(d, prev, sizeof d) != 0) {
 +			memcpy(prev, d, sizeof d);
 +			changes++;
-+			if (changes <= 400) {
-+				printf("SWEET TOUCH: D[%u] %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-+				    changes,
-+				    d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
-+				    d[8], d[9], d[10], d[11], d[12]);
++			printf("SWEET TOUCH: D[%u] %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    changes,
++			    d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
++			    d[8], d[9], d[10], d[11], d[12]);
++			if (wide_left) {
++				wide_left--;
++				rmi_dump("T-data", rmi_f12.page, rmi_f12.data, 13);
++				rmi_dump("T-ctrl", rmi_f12.page, rmi_f12.ctrl, 24);
  			}
 -			printf("SWEET TOUCH: probe raw %#x: %s\n", NOR_VERSION_REG + off, line);
 -		}
@@ -1568,17 +1579,42 @@
 -			if (err) {
 -				if ((errors++ % 100u) == 0) {
 -					printf("SWEET TOUCH: report err=%d irq=%#x\n", err, st.irq_status);
-+			for (unsigned i = 0; i < rmi_max_fingers; ++i) {
-+				unsigned off = rmi_data1_off + i * RMI_FINGER_SIZE;
-+				if (off + RMI_FINGER_SIZE > sizeof d) {
-+					break;
++			{
++				unsigned lgx = (unsigned)d[1] | ((unsigned)d[2] << 8);
++				unsigned lgy = (unsigned)d[3] | ((unsigned)d[4] << 8);
++				unsigned bex = ((unsigned)d[1] << 8) | (unsigned)d[2];
++				unsigned bey = ((unsigned)d[3] << 8) | (unsigned)d[4];
++				unsigned p45 = ((unsigned)d[4] << 8) | (unsigned)d[5];
++				printf("SWEET TOUCH: obj0 t=%u lgxy=%u,%u z=%u wx=%u wy=%u | be=%u,%u p45=%u\n",
++				    d[0], lgx, lgy, d[5], d[6], d[7], bex, bey, p45);
++			}
++			{
++				unsigned mask = 0;
++				int cx[RMI_MAX_FINGERS], cy[RMI_MAX_FINGERS];
++				memset(cx, 0, sizeof cx);
++				memset(cy, 0, sizeof cy);
++				for (unsigned i = 0; i < rmi_max_fingers; ++i) {
++					unsigned off = rmi_data1_off + i * RMI_FINGER_SIZE;
++					if (off + RMI_FINGER_SIZE > sizeof d) {
++						break;
++					}
++					if (d[off] == 0x01u) {
++						unsigned rx = (unsigned)d[off + 1] | ((unsigned)d[off + 2] << 8);
++						unsigned ry = (unsigned)d[off + 3] | ((unsigned)d[off + 4] << 8);
++						ts_map(rx, ry, &cx[i], &cy[i]);
++						mask |= (1u << i);
++					}
  				}
 -				if (errors == 10) {
 -					touch_report(0, st.x, st.y); /* release after persistent bad reads */
-+				if (d[off] != 0 && d[off] != 0xff) {
-+					printf("SWEET TOUCH: obj[%u] raw %02x %02x %02x %02x %02x %02x %02x %02x\n",
-+					    i, d[off], d[off + 1], d[off + 2], d[off + 3],
-+					    d[off + 4], d[off + 5], d[off + 6], d[off + 7]);
++				for (unsigned i = 0; i < rmi_max_fingers; ++i) {
++					if (mask & (1u << i)) {
++						sweet_hid_touch((int)i, 1, cx[i], cy[i]);
++						prev_x[i] = cx[i];
++						prev_y[i] = cy[i];
++					} else if (prev_mask & (1u << i)) {
++						sweet_hid_touch((int)i, 0, prev_x[i], prev_y[i]);
++					}
  				}
 -				if (st.kind == TOUCH_GOODIX_NOR && errors == 20) {
 -					/* An IC reset (ESD, watchdog) turns doze back on. */
@@ -1586,13 +1622,14 @@
 -				}
 -			} else {
 -				errors = 0;
++				prev_mask = mask;
  			}
  		}
 -		touch_wait(10);
 -	}
 -	touch_report(0, st.x, st.y);
 +		if ((++ticks % 2000u) == 0u) {
-+			printf("SWEET TOUCH: data watch ticks=%u changes=%u i2c-errors=%u\n",
++			printf("SWEET TOUCH: watch ticks=%u changes=%u i2c-errors=%u\n",
 +			    ticks, changes, ts_i2c_errors);
 +		}
 +		ts_wait(10);
@@ -1600,7 +1637,7 @@
  out:
  	(void)thread_terminate(current_thread());
  	thread_block(THREAD_CONTINUE_NULL);
-@@ -946,26 +728,20 @@
+@@ -946,26 +765,20 @@
  void
  sweet_touch_init(void)
  {
