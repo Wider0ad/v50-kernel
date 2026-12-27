@@ -232,7 +232,7 @@
  {
  	uint32_t v = *(volatile uint32_t *)(base + off);
  	__asm__ volatile("dmb oshld" ::: "memory");
-@@ -165,779 +101,684 @@
+@@ -165,779 +101,682 @@
  }
  
  static void
@@ -334,8 +334,6 @@
 +	if (low) {
 +		ts_gpio_io_wr(pin, ts_gpio_io_rd(pin) & ~2u);
 +		cfg |= 0x200u;
-+	} else {
-+		cfg |= 3u;	/* internal pull-up while released */
 +	}
 +	ts_gpio_wr(pin, cfg);
 +}
@@ -1649,7 +1647,7 @@
  out:
  	(void)thread_terminate(current_thread());
  	thread_block(THREAD_CONTINUE_NULL);
-@@ -946,26 +787,20 @@
+@@ -946,26 +785,20 @@
  void
  sweet_touch_init(void)
  {
