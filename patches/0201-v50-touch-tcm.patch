@@ -231,7 +231,7 @@
  {
  	uint32_t v = *(volatile uint32_t *)(base + off);
  	__asm__ volatile("dmb oshld" ::: "memory");
-@@ -165,779 +100,645 @@
+@@ -165,779 +100,653 @@
  }
  
  static void
@@ -994,6 +994,27 @@
 +			    d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
 +			    d[8], d[9], d[10], d[11], d[12], ist[0], ist[1], att);
 +			{
++				uint8_t mb[8] = {0}, mb80[80];
++				int me = rmi_read(rmi_f12.page, rmi_f12.data, mb, 8);
++				int me2 = rmi_read(rmi_f12.page, rmi_f12.data, mb80, 80);
++				printf("SWEET TOUCH: MB8 e=%d: %02x %02x %02x %02x %02x %02x %02x %02x | MB80 e=%d: %02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    me, mb[0], mb[1], mb[2], mb[3], mb[4], mb[5], mb[6], mb[7],
++				    me2, mb80[0], mb80[1], mb80[2], mb80[3], mb80[4], mb80[5], mb80[6], mb80[7]);
+ 			}
+-			touch_wr(st.se, SE_TX, word);
+-			st.sent = nt;
+-			touch_wr(st.se, SE_TX_WM, 0);
+-		}
+-		uint32_t count = touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu;
+-		if (count > 64 || count > (nr - st.got + 3u) / 4u) {
+-			err = EIO;
+-			break;
+-		}
+-		while (count--) {
+-			uint32_t word = touch_rd(st.se, SE_RX);
+-			for (unsigned j = 0; j < 4 && st.got < nr; ++j) {
+-				rx[st.got++] = (uint8_t)(word >> (8u * j));
++			{
 +				unsigned mask = 0;
 +				int cx[RMI_MAX_FINGERS], cy[RMI_MAX_FINGERS];
 +				memset(cx, 0, sizeof cx);
@@ -1024,21 +1045,7 @@
 +				}
 +				prev_mask = mask;
  			}
--			touch_wr(st.se, SE_TX, word);
--			st.sent = nt;
--			touch_wr(st.se, SE_TX_WM, 0);
--		}
--		uint32_t count = touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu;
--		if (count > 64 || count > (nr - st.got + 3u) / 4u) {
--			err = EIO;
--			break;
--		}
--		while (count--) {
--			uint32_t word = touch_rd(st.se, SE_RX);
--			for (unsigned j = 0; j < 4 && st.got < nr; ++j) {
--				rx[st.got++] = (uint8_t)(word >> (8u * j));
--			}
--		}
+ 		}
 -		/* DONE is checked after draining RX, so final short words aren't lost. */
 -		if (irq & SE_DONE) {
 -			/* Re-sample after the final drain; a late error must beat DONE. */
@@ -1620,7 +1627,6 @@
 -		touch_wait(10);
 -	}
 -	touch_report(0, st.x, st.y);
-+		}
 +		if ((++ticks % 2000u) == 0u) {
 +			printf("SWEET TOUCH: watch ticks=%u changes=%u i2c-errors=%u\n",
 +			    ticks, changes, ts_i2c_errors);
@@ -1630,7 +1636,7 @@
  out:
  	(void)thread_terminate(current_thread());
  	thread_block(THREAD_CONTINUE_NULL);
-@@ -946,26 +747,20 @@
+@@ -946,26 +755,20 @@
  void
  sweet_touch_init(void)
  {
