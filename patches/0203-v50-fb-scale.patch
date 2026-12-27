@@ -12,7 +12,7 @@
 +#define SWEET_FB_PANEL_W                1440
 +#define SWEET_FB_PANEL_H                3120
 +
-+extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
  
  class IOMobileFramebuffer : public IOService {
  	OSDeclareDefaultStructors(IOMobileFramebuffer);
