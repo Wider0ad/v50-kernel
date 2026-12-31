@@ -231,7 +231,7 @@
  {
  	uint32_t v = *(volatile uint32_t *)(base + off);
  	__asm__ volatile("dmb oshld" ::: "memory");
-@@ -165,779 +100,683 @@
+@@ -165,779 +100,697 @@
  }
  
  static void
@@ -378,6 +378,22 @@
 +	}
 +}
 +
++/* Release SCL and wait for it to actually rise; the target may stretch the
++ * clock (hold SCL low) between bytes, and reading SDA before SCL rises
++ * yields garbage.  Returns 0 once SCL is high. */
++static int
++bb_scl_rise(void)
++{
++	bb_scl(1);
++	for (unsigned i = 0; i < 400; ++i) {
++		if (ts_gpio_io_rd(bb_scl_pin) & 1u) {
++			return 0;
++		}
++		bb_delay();
++	}
++	return -1;
++}
++
 +static uint8_t
 +bb_rx_byte(bool ack)
 +{
@@ -386,35 +402,33 @@
 +	bb_sda(1);
 +	for (int i = 7; i >= 0; --i) {
 +		bb_delay();
-+		bb_scl(1);
-+		bb_delay();
++		(void)bb_scl_rise();
 +		v = (uint8_t)((v << 1) | (uint8_t)bb_sda_read());
 +		bb_scl(0);
 +	}
 +	bb_sda(ack ? 0 : 1);
 +	bb_delay();
-+	bb_scl(1);
-+	bb_delay();
++	(void)bb_scl_rise();
 +	bb_scl(0);
 +	bb_sda(1);
 +	bb_delay();
 +	return v;
 +}
 +
-+/* Returns 0 when the target acknowledged the byte just sent. */
++
 +static int
 +bb_ack(void)
 +{
 +	int ack;
 +	bb_sda(1);
 +	bb_delay();
-+	bb_scl(1);
-+	bb_delay();
++	(void)bb_scl_rise();
 +	ack = bb_sda_read();
 +	bb_scl(0);
 +	bb_delay();
 +	return ack ? ENXIO : 0;
 +}
++
 +
 +/* Clock nine pulses so a target holding SDA low can let go. */
 +static void
@@ -1645,7 +1659,7 @@
  out:
  	(void)thread_terminate(current_thread());
  	thread_block(THREAD_CONTINUE_NULL);
-@@ -946,26 +785,20 @@
+@@ -946,26 +799,20 @@
  void
  sweet_touch_init(void)
  {
