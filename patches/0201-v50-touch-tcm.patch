@@ -231,7 +231,7 @@
  {
  	uint32_t v = *(volatile uint32_t *)(base + off);
  	__asm__ volatile("dmb oshld" ::: "memory");
-@@ -165,779 +100,653 @@
+@@ -165,779 +100,661 @@
  }
  
  static void
@@ -993,13 +993,21 @@
 +			    changes,
 +			    d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
 +			    d[8], d[9], d[10], d[11], d[12], ist[0], ist[1], att);
-+			{
-+				uint8_t mb[8] = {0}, mb80[80];
-+				int me = rmi_read(rmi_f12.page, rmi_f12.data, mb, 8);
-+				int me2 = rmi_read(rmi_f12.page, rmi_f12.data, mb80, 80);
-+				printf("SWEET TOUCH: MB8 e=%d: %02x %02x %02x %02x %02x %02x %02x %02x | MB80 e=%d: %02x %02x %02x %02x %02x %02x %02x %02x\n",
-+				    me, mb[0], mb[1], mb[2], mb[3], mb[4], mb[5], mb[6], mb[7],
-+				    me2, mb80[0], mb80[1], mb80[2], mb80[3], mb80[4], mb80[5], mb80[6], mb80[7]);
++			/* Offset scan: try every 8-byte window inside the 13-byte data
++			 * block as a candidate F12 data1 object: [0]=type, [1..2]=x,
++			 * [3..4]=y.  Print windows whose type looks like a touch object
++			 * so the real data1 offset and moving x/y bytes show up. */
++			for (unsigned off = 0; off + RMI_FINGER_SIZE <= sizeof d; ++off) {
++				unsigned t = d[off];
++				if (t != 0x01u && t != 0x03u) {
++					continue;
++				}
++				unsigned sx = (unsigned)d[off + 1] | ((unsigned)d[off + 2] << 8);
++				unsigned sy = (unsigned)d[off + 3] | ((unsigned)d[off + 4] << 8);
++				printf("SWEET TOUCH: scan off=%u t=%u x=%u y=%u raw %02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    off, t, sx, sy,
++				    d[off], d[off + 1], d[off + 2], d[off + 3],
++				    d[off + 4], d[off + 5], d[off + 6], d[off + 7]);
  			}
 -			touch_wr(st.se, SE_TX, word);
 -			st.sent = nt;
@@ -1636,7 +1644,7 @@
  out:
  	(void)thread_terminate(current_thread());
  	thread_block(THREAD_CONTINUE_NULL);
-@@ -946,26 +755,20 @@
+@@ -946,26 +763,20 @@
  void
  sweet_touch_init(void)
  {
