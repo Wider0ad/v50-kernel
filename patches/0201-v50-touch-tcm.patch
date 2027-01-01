@@ -1711,7 +1711,7 @@
  	if (kr == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	} else {
-@@ -973,3 +891,6821 @@
+@@ -973,3 +891,6840 @@
  	}
  }
  #endif /* ARM64_BOARD_CONFIG_SWEET */
@@ -1849,20 +1849,39 @@
 +		return -1;
 +	}
 +
-+	/* 0. Read the F34 query in normal mode for the bootloader id: the
-+	 * ENTER_BL payload must carry the chip's BL revision, not 0/0. */
++	/* 0. The bit-bang multi-byte read is unreliable, so re-read the F34 PDT
++	 * entry BYTEWISE to get the true query base and fn_version, then dump the
++	 * F34 query region bytewise to find the real bootloader id. */
 +	{
-+		uint8_t q0 = 0, qb[2];
-+		unsigned off, i;
-+		(void)rmi_read(rmi_f34.page, rmi_f34.query, &q0, 1);
-+		off = (unsigned)(q0 & 0x07u) + 1u;
-+		for (i = 0; i < sizeof qb; ++i) {
-+			qb[i] = 0;
-+			(void)rmi_read(rmi_f34.page, (uint8_t)(rmi_f34.query + off + i), &qb[i], 1);
++		uint8_t pd[6], fqd[32];
++		unsigned off, i, fq;
++		for (i = 0; i < 6u; ++i) {
++			pd[i] = 0;
++			(void)rmi_read(rmi_f34.page, (uint8_t)(RMI_PDT_START + i), &pd[i], 1);
 +		}
-+		bl_minor = qb[0];
-+		bl_major = qb[1];
-+		printf("SWEET TOUCH: FW pre-BL id=%u.%u\n", bl_major, bl_minor);
++		fq = pd[0];
++		printf("SWEET TOUCH: FW PDT34 q=%#x c=%#x ctl=%#x dat=%#x v=%#x fn=%#x\n",
++		    pd[0], pd[1], pd[2], pd[3], pd[4] >> 4, pd[5]);
++		for (i = 0; i < sizeof fqd; ++i) {
++			fqd[i] = 0;
++			(void)rmi_read(rmi_f34.page, (uint8_t)(fq + i), &fqd[i], 1);
++		}
++		printf("SWEET TOUCH: FW F34Q @%#x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++		    fq, fqd[0], fqd[1], fqd[2], fqd[3], fqd[4], fqd[5], fqd[6], fqd[7],
++		    fqd[8], fqd[9], fqd[10], fqd[11], fqd[12], fqd[13], fqd[14], fqd[15]);
++		/* V7: query_0.subpacket_1_size (bits 0..2) -> offset; bl id at +1/+2. */
++		off = (unsigned)(fqd[0] & 0x07u) + 1u;
++		bl_minor = fqd[off];
++		bl_major = fqd[off + 1];
++		printf("SWEET TOUCH: FW pre-BL id=%u.%u (q0=%#x off=%u)\n",
++		    bl_major, bl_minor, fqd[0], off);
++		/* If the V7 read yields a bogus major (>8), fall back to V5/V6 layout
++		 * where the bootloader id sits directly at query_base. */
++		if (bl_major > 8u) {
++			bl_minor = fqd[0];
++			bl_major = fqd[1];
++			printf("SWEET TOUCH: FW pre-BL id(V56)=%u.%u\n", bl_major, bl_minor);
++		}
 +	}
 +
 +	/* 1. Enter flash programming mode. */
