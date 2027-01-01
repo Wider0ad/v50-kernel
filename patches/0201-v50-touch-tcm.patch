@@ -1748,7 +1748,7 @@
  	if (kr == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	} else {
-@@ -973,3 +929,6835 @@
+@@ -973,3 +929,6839 @@
  	}
  }
  #endif /* ARM64_BOARD_CONFIG_SWEET */
@@ -1761,20 +1761,17 @@
 + * bit-bangs byte by byte. */
 +
 +#define RMI_F34_FN            0x34u
-+#define RMI_F34_OFF_STATUS    0u
-+#define RMI_F34_OFF_PART      1u
-+#define RMI_F34_OFF_BLOCK     2u
-+#define RMI_F34_OFF_TRANS     4u
-+#define RMI_F34_OFF_CMD       6u
-+#define RMI_F34_OFF_PAYLOAD   7u
++/* V6 (BL_V6) data register offsets, relative to the F34 data base. */
++#define RMI_F34_OFF_BLOCK     0u
++#define RMI_F34_OFF_PAYLOAD   1u
++#define RMI_F34_OFF_CMD       2u
++#define RMI_F34_OFF_STATUS    3u
 +
++/* V5/V6 F34 command values. */
 +#define RMI_F34_CMD_IDLE      0x00u
-+#define RMI_F34_CMD_ENTER_BL  0x01u
-+#define RMI_F34_CMD_WRITE     0x03u
-+#define RMI_F34_CMD_ERASE     0x04u
-+
-+#define RMI_F34_PART_BOOTLOADER 0x01u
-+#define RMI_F34_PART_CORE_CODE  0x07u
++#define RMI_F34_CMD_WRITE_FW  0x01u
++#define RMI_F34_CMD_ERASE_ALL 0x06u
++#define RMI_F34_CMD_ENTER_BL  0x0Fu
 +
 +#define RMI_V10_UI_CONTAINER        1u
 +#define RMI_V10_CORE_CODE_CONTAINER 18u
@@ -1818,17 +1815,35 @@
 +	}
 +}
 +
-+/* V7 single-transaction command: write partition_id + command + payload to
-+ * the F34 data register (8 bytes starting at partition_id offset). */
++/* V6 command: write the bootloader id (2 bytes) to the payload register,
++ * then the command byte to the command register (which overwrites the 2nd
++ * payload byte).  pl0 = bl_minor, pl1 = bl_major. */
 +static int
-+rmi_fw_cmd(uint8_t partition, uint8_t command, uint8_t pl0, uint8_t pl1)
++rmi_fw_cmd(uint8_t command, uint8_t pl0, uint8_t pl1)
 +{
-+	uint8_t tx[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-+	tx[0] = partition;   /* -> data+1 */
-+	tx[5] = command;     /* -> data+6 */
-+	tx[6] = pl0;         /* -> data+7 */
-+	tx[7] = pl1;         /* -> data+8 */
-+	return rmi_write(rmi_f34.page, (uint8_t)(rmi_f34.data + RMI_F34_OFF_PART), tx, sizeof tx);
++	uint8_t payload[2];
++	int e;
++	payload[0] = pl0;
++	payload[1] = pl1;
++	e = rmi_write(rmi_f34.page, (uint8_t)(rmi_f34.data + RMI_F34_OFF_PAYLOAD), payload, sizeof payload);
++	if (e) {
++		return e;
++	}
++	return rmi_write(rmi_f34.page, (uint8_t)(rmi_f34.data + RMI_F34_OFF_CMD), &command, 1);
++}
++
++/* Write a full block (block_size bytes) to the payload FIFO in one burst. */
++static int
++rmi_fw_burst(uint8_t page, uint8_t addr, const uint8_t *buf, size_t n)
++{
++	uint8_t tx[33];
++	if (n > 32u) {
++		return -90;
++	}
++	(void)rmi_set_page(page);
++	tx[0] = addr;
++	memcpy(tx + 1, buf, n);
++	return ts_i2c_write(tx, n + 1);
 +}
 +
 +/* Locate the firmware (UI/CORE_CODE) container inside a V10 .img. */
@@ -1878,7 +1893,7 @@
 +	uint8_t val;
 +	const uint8_t *fwdata;
 +	size_t fwdata_len;
-+	unsigned block_size, payload_length, bl_minor, bl_major, tries;
++	unsigned block_size, payload_length, bl_minor, bl_major, ui_fw_blocks, tries;
 +
 +	printf("SWEET TOUCH: FW flash start (img=%u bytes)\n", (unsigned)fw_len);
 +	if (!rmi_have_f34) {
@@ -1915,7 +1930,7 @@
 +	}
 +
 +	/* 1. Enter flash programming mode. */
-+	err = rmi_fw_cmd(RMI_F34_PART_BOOTLOADER, RMI_F34_CMD_ENTER_BL, (uint8_t)bl_minor, (uint8_t)bl_major);
++	err = rmi_fw_cmd(RMI_F34_CMD_ENTER_BL, (uint8_t)bl_minor, (uint8_t)bl_major);
 +	if (err) {
 +		printf("SWEET TOUCH: FW enter BL write err %d\n", err);
 +		return err;
@@ -1948,26 +1963,26 @@
 +	printf("SWEET TOUCH: FW BL F34 page=%u data=%#x query=%#x\n",
 +	    rmi_f34.page, rmi_f34.data, rmi_f34.query);
 +
-+	/* 4. Read F34 query 0..7 for block size / payload length / BL revision. */
++	/* 4. V6 query (no subpacket offset): q[0..1]=bootloader id,
++	 * q[2]=block_size (1 byte = 32 on the S3707). */
 +	{
-+		uint8_t q0 = 0, q[20];
-+		unsigned off, i;
-+		rmi_read(rmi_f34.page, rmi_f34.query, &q0, 1);
-+		off = (unsigned)(q0 & 0x07u) + 1u;
++		uint8_t q[8];
++		unsigned i;
 +		rmi_dump("FW F34Q-BL", rmi_f34.page, rmi_f34.query, 32);
-+		printf("SWEET TOUCH: FW F34Q-BL q0=%#x off=%u (page=%u)\n", q0, off, rmi_f34.page);
 +		for (i = 0; i < sizeof q; ++i) {
 +			q[i] = 0;
-+			rmi_read(rmi_f34.page, (uint8_t)(rmi_f34.query + off + i), &q[i], 1);
++			rmi_read(rmi_f34.page, (uint8_t)(rmi_f34.query + i), &q[i], 1);
 +		}
-+		bl_minor = q[0];
-+		bl_major = q[1];
-+		block_size = (unsigned)q[7] | ((unsigned)q[8] << 8);
-+		payload_length = (unsigned)q[15] | ((unsigned)q[16] << 8);
-+		printf("SWEET TOUCH: FW BL=%u.%u block_size=%u payload_length=%u\n",
-+		    bl_major, bl_minor, block_size, payload_length);
-+		if (block_size < 8u || block_size > 4096u || payload_length == 0u) {
-+			printf("SWEET TOUCH: FW bad block_size/payload\n");
++		bl_major = q[0];
++		bl_minor = q[1];
++		block_size = (unsigned)q[2];
++		/* ui_firmware block count = query[3..4] (big-endian); ui_config at q[5..6]. */
++		ui_fw_blocks = ((unsigned)q[3] << 8) | (unsigned)q[4];
++		payload_length = 1u;
++		printf("SWEET TOUCH: FW BL=%u.%u block_size=%u ui_fw_blocks=%u (q=%02x %02x %02x %02x %02x %02x)\n",
++		    bl_major, bl_minor, block_size, ui_fw_blocks, q[0], q[1], q[2], q[3], q[4], q[5]);
++		if (block_size < 8u || block_size > 256u) {
++			printf("SWEET TOUCH: FW bad block_size=%u\n", block_size);
 +			return -1;
 +		}
 +	}
@@ -1982,7 +1997,7 @@
 +	    (unsigned)(fwdata - fw), (unsigned)fwdata_len);
 +
 +	/* 6. Erase the core-code partition. */
-+	err = rmi_fw_cmd(RMI_F34_PART_CORE_CODE, RMI_F34_CMD_ERASE,
++	err = rmi_fw_cmd(RMI_F34_CMD_ERASE_ALL,
 +	    (uint8_t)bl_minor, (uint8_t)bl_major);
 +	if (err) {
 +		printf("SWEET TOUCH: FW erase write err %d\n", err);
@@ -1995,59 +2010,48 @@
 +	}
 +	printf("SWEET TOUCH: FW erase done\n");
 +
-+	/* 7. Write the firmware blocks. */
++	/* 7. Write the firmware blocks (V6: block_number + block_data + command). */
 +	{
-+		unsigned block_count = (unsigned)((fwdata_len + block_size - 1u) / block_size);
-+		unsigned remaining = block_count;
++		/* Only flash the ui_firmware partition: ui_fw_blocks blocks of the
++		 * CORE_CODE container (ui_config + 64-byte footer are NOT written). */
++		unsigned block_count = ui_fw_blocks;
 +		const uint8_t *p = fwdata;
++		unsigned blk;
++		printf("SWEET TOUCH: FW flashing ui_firmware: %u blocks = %u bytes (of %u-byte img)\n",
++		    block_count, block_count * block_size, (unsigned)fwdata_len);
 +
-+		val = RMI_F34_PART_CORE_CODE;
-+		err = rmi_write(rmi_f34.page, (uint8_t)(rmi_f34.data + RMI_F34_OFF_PART), &val, 1);
-+		if (err) {
-+			return err;
-+		}
-+		/* Block number starts at 0 (16-bit LE); the controller auto-advances. */
++		/* Block number starts at 0 (16-bit); the controller auto-advances. */
 +		err = rmi_fw_wr16(rmi_f34.page, (uint8_t)(rmi_f34.data + RMI_F34_OFF_BLOCK), 0u);
 +		if (err) {
 +			return err;
 +		}
 +
-+		while (remaining) {
-+			unsigned transfer = remaining < payload_length ? remaining : payload_length;
-+			unsigned nbytes;
-+			unsigned i;
-+			if (transfer == 0u) {
-+				transfer = remaining;
++		for (blk = 0; blk < block_count; blk++) {
++			unsigned nbytes = block_size;
++			if (nbytes > (unsigned)(fwdata_len - (size_t)(p - fwdata))) {
++				nbytes = (unsigned)(fwdata_len - (size_t)(p - fwdata));
 +			}
-+			nbytes = transfer * block_size;
-+
-+			err = rmi_fw_wr16(rmi_f34.page, (uint8_t)(rmi_f34.data + RMI_F34_OFF_TRANS), transfer);
++			/* write the full block to the payload FIFO in one burst */
++			err = rmi_fw_burst(rmi_f34.page,
++			    (uint8_t)(rmi_f34.data + RMI_F34_OFF_PAYLOAD), p, nbytes);
 +			if (err) {
 +				return err;
 +			}
-+			val = RMI_F34_CMD_WRITE;
++			p += block_size;
++
++			val = RMI_F34_CMD_WRITE_FW;
 +			err = rmi_write(rmi_f34.page, (uint8_t)(rmi_f34.data + RMI_F34_OFF_CMD), &val, 1);
 +			if (err) {
 +				return err;
 +			}
-+			for (i = 0; i < nbytes; ++i) {
-+				uint8_t b = p[i];
-+				err = rmi_write(rmi_f34.page,
-+				    (uint8_t)(rmi_f34.data + RMI_F34_OFF_PAYLOAD + i), &b, 1);
-+				if (err) {
-+					return err;
-+				}
-+			}
-+			p += nbytes;
 +
 +			err = rmi_fw_wait_idle();
 +			if (err) {
 +				return err;
 +			}
-+			remaining -= transfer;
 +		}
 +		printf("SWEET TOUCH: FW wrote %u blocks (%u bytes)\n",
-+		    block_count, (unsigned)fwdata_len);
++		    block_count, block_count * block_size);
 +	}
 +
 +	/* 8. Soft reset (F01 command 0x01), then re-discover + set_configured. */
