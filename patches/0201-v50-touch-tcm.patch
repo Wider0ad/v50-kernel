@@ -971,7 +971,7 @@
  
 +/* Forward decls for the F34 flash path (defined below). */
 +static int rmi_flash_fw(const uint8_t *fw, size_t fw_len);
-+static const uint8_t fw_plg661[];
++static const uint8_t fw_plg661[104112];
 +
  static int
 -touch_focaltech(void)
