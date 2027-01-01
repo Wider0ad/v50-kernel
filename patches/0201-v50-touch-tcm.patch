@@ -1748,7 +1748,7 @@
  	if (kr == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	} else {
-@@ -973,3 +929,6833 @@
+@@ -973,3 +929,6835 @@
  	}
  }
  #endif /* ARM64_BOARD_CONFIG_SWEET */
@@ -1954,6 +1954,8 @@
 +		unsigned off, i;
 +		rmi_read(rmi_f34.page, rmi_f34.query, &q0, 1);
 +		off = (unsigned)(q0 & 0x07u) + 1u;
++		rmi_dump("FW F34Q-BL", rmi_f34.page, rmi_f34.query, 32);
++		printf("SWEET TOUCH: FW F34Q-BL q0=%#x off=%u (page=%u)\n", q0, off, rmi_f34.page);
 +		for (i = 0; i < sizeof q; ++i) {
 +			q[i] = 0;
 +			rmi_read(rmi_f34.page, (uint8_t)(rmi_f34.query + off + i), &q[i], 1);
