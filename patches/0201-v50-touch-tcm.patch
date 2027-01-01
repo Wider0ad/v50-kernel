@@ -1711,7 +1711,7 @@
  	if (kr == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	} else {
-@@ -973,3 +891,6805 @@
+@@ -973,3 +891,6821 @@
  	}
  }
  #endif /* ARM64_BOARD_CONFIG_SWEET */
@@ -1849,8 +1849,24 @@
 +		return -1;
 +	}
 +
++	/* 0. Read the F34 query in normal mode for the bootloader id: the
++	 * ENTER_BL payload must carry the chip's BL revision, not 0/0. */
++	{
++		uint8_t q0 = 0, qb[2];
++		unsigned off, i;
++		(void)rmi_read(rmi_f34.page, rmi_f34.query, &q0, 1);
++		off = (unsigned)(q0 & 0x07u) + 1u;
++		for (i = 0; i < sizeof qb; ++i) {
++			qb[i] = 0;
++			(void)rmi_read(rmi_f34.page, (uint8_t)(rmi_f34.query + off + i), &qb[i], 1);
++		}
++		bl_minor = qb[0];
++		bl_major = qb[1];
++		printf("SWEET TOUCH: FW pre-BL id=%u.%u\n", bl_major, bl_minor);
++	}
++
 +	/* 1. Enter flash programming mode. */
-+	err = rmi_fw_cmd(RMI_F34_PART_BOOTLOADER, RMI_F34_CMD_ENTER_BL, 0, 0);
++	err = rmi_fw_cmd(RMI_F34_PART_BOOTLOADER, RMI_F34_CMD_ENTER_BL, (uint8_t)bl_minor, (uint8_t)bl_major);
 +	if (err) {
 +		printf("SWEET TOUCH: FW enter BL write err %d\n", err);
 +		return err;
