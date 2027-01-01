@@ -1711,7 +1711,7 @@
  	if (kr == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	} else {
-@@ -973,3 +891,6840 @@
+@@ -973,3 +891,6833 @@
  	}
  }
  #endif /* ARM64_BOARD_CONFIG_SWEET */
@@ -1869,19 +1869,12 @@
 +		printf("SWEET TOUCH: FW F34Q @%#x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
 +		    fq, fqd[0], fqd[1], fqd[2], fqd[3], fqd[4], fqd[5], fqd[6], fqd[7],
 +		    fqd[8], fqd[9], fqd[10], fqd[11], fqd[12], fqd[13], fqd[14], fqd[15]);
-+		/* V7: query_0.subpacket_1_size (bits 0..2) -> offset; bl id at +1/+2. */
-+		off = (unsigned)(fqd[0] & 0x07u) + 1u;
-+		bl_minor = fqd[off];
-+		bl_major = fqd[off + 1];
-+		printf("SWEET TOUCH: FW pre-BL id=%u.%u (q0=%#x off=%u)\n",
-+		    bl_major, bl_minor, fqd[0], off);
-+		/* If the V7 read yields a bogus major (>8), fall back to V5/V6 layout
-+		 * where the bootloader id sits directly at query_base. */
-+		if (bl_major > 8u) {
-+			bl_minor = fqd[0];
-+			bl_major = fqd[1];
-+			printf("SWEET TOUCH: FW pre-BL id(V56)=%u.%u\n", bl_major, bl_minor);
-+		}
++		/* F34 query layout on the S3707: query[0] = bl_major_revision,
++		 * query[1] = bl_minor_revision (firmware ..._BLV86_... = V8.6). */
++		bl_major = fqd[0];
++		bl_minor = fqd[1];
++		printf("SWEET TOUCH: FW pre-BL id=%u.%u (q=%02x %02x)\n",
++		    bl_major, bl_minor, fqd[0], fqd[1]);
 +	}
 +
 +	/* 1. Enter flash programming mode. */
