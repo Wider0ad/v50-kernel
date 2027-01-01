@@ -231,7 +231,7 @@
  {
  	uint32_t v = *(volatile uint32_t *)(base + off);
  	__asm__ volatile("dmb oshld" ::: "memory");
-@@ -165,779 +100,697 @@
+@@ -165,779 +100,746 @@
  }
  
  static void
@@ -495,7 +495,7 @@
 +
 +static struct {
 +	uint8_t page, query, cmd, ctrl, data;
-+} rmi_f01, rmi_f12;
++} rmi_f01, rmi_f12, rmi_f54, rmi_f55, rmi_f51;
 +static bool rmi_have_f01, rmi_have_f12;
 +static uint8_t rmi_ctrl_pres[4];	/* ctrl0..31 presence bits */
 +static uint8_t rmi_data_pres[2];	/* data0..15 presence bits */
@@ -619,6 +619,9 @@
 +{
 +	memset(&rmi_f01, 0, sizeof rmi_f01);
 +	memset(&rmi_f12, 0, sizeof rmi_f12);
++	memset(&rmi_f54, 0, sizeof rmi_f54);
++	memset(&rmi_f55, 0, sizeof rmi_f55);
++	memset(&rmi_f51, 0, sizeof rmi_f51);
 +	rmi_have_f01 = rmi_have_f12 = false;
 +	for (unsigned page = 0; page < 10; ++page) {
 +		for (int addr = (int)RMI_PDT_START; addr >= (int)RMI_PDT_END; addr -= (int)RMI_PDT_SIZE) {
@@ -750,7 +753,25 @@
 -			    !(touch_rd(st.se, SE_RX_COUNT) & 0x1ffffffu)) {
 -				touch_wr(st.se, SE_IRQ_CLR, irq);
 -				return err;
--			}
++			else if (d[5] == 0x54) {
++				rmi_f54.page = (uint8_t)page;
++				rmi_f54.query = d[0];
++				rmi_f54.cmd = d[1];
++				rmi_f54.ctrl = d[2];
++				rmi_f54.data = d[3];
++			} else if (d[5] == 0x55) {
++				rmi_f55.page = (uint8_t)page;
++				rmi_f55.query = d[0];
++				rmi_f55.cmd = d[1];
++				rmi_f55.ctrl = d[2];
++				rmi_f55.data = d[3];
++			} else if (d[5] == 0x51) {
++				rmi_f51.page = (uint8_t)page;
++				rmi_f51.query = d[0];
++				rmi_f51.cmd = d[1];
++				rmi_f51.ctrl = d[2];
++				rmi_f51.data = d[3];
+ 			}
 -			break;
 -		}
 -		if (nt && !st.sent && (irq & SE_TX_WM_IRQ)) {
@@ -1558,7 +1579,7 @@
 +	 * attention at data+3), pclm10 masked x/y parse, report via SweetHID. */
 +	uint8_t prev[13], prev_ist[2] = {0xff, 0xff};
 +	memset(prev, 0xff, sizeof prev);
-+	unsigned changes = 0, ticks = 0, errors = 0;
++	unsigned changes = 0, ticks = 0, errors = 0, fndump = 12;
 +	unsigned prev_mask = 0;
 +	int prev_x[RMI_MAX_FINGERS], prev_y[RMI_MAX_FINGERS];
 +	memset(prev_x, 0, sizeof prev_x);
@@ -1610,6 +1631,36 @@
 +				    d[off], d[off + 1], d[off + 2], d[off + 3],
 +				    d[off + 4], d[off + 5], d[off + 6], d[off + 7]);
 +			}
++
++			if (fndump) {
++				fndump--;
++				struct { const char *n; uint8_t p, c, d; } fn[3] = {
++					{"F54", rmi_f54.page, rmi_f54.ctrl, rmi_f54.data},
++					{"F55", rmi_f55.page, rmi_f55.ctrl, rmi_f55.data},
++					{"F51", rmi_f51.page, rmi_f51.ctrl, rmi_f51.data},
++				};
++				for (unsigned k = 0; k < 3; ++k) {
++					uint8_t b[16];
++					for (unsigned i = 0; i < sizeof b; ++i) {
++						b[i] = 0;
++						(void)rmi_read(fn[k].p, (uint8_t)(fn[k].d + i), &b[i], 1);
++					}
++					printf("SWEET TOUCH: %s dat@%#x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++					    fn[k].n, fn[k].d, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
++					    b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
++					uint8_t c[16];
++					for (unsigned i = 0; i < sizeof c; ++i) {
++						c[i] = 0;
++						(void)rmi_read(fn[k].p, (uint8_t)(fn[k].c + i), &c[i], 1);
++					}
++					printf("SWEET TOUCH: %s ctl@%#x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++					    fn[k].n, fn[k].c, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
++					    c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]);
+ 				}
+-				if (st.kind == TOUCH_GOODIX_NOR && errors == 20) {
+-					/* An IC reset (ESD, watchdog) turns doze back on. */
+-					(void)touch_nor_doze_off();
++			}
 +			{
 +				unsigned mask = 0;
 +				int cx[RMI_MAX_FINGERS], cy[RMI_MAX_FINGERS];
@@ -1630,9 +1681,8 @@
 +						    d[off + 4], d[off + 5], d[off + 6], d[off + 7], rx, ry);
 +					}
  				}
--				if (st.kind == TOUCH_GOODIX_NOR && errors == 20) {
--					/* An IC reset (ESD, watchdog) turns doze back on. */
--					(void)touch_nor_doze_off();
+-			} else {
+-				errors = 0;
 +				for (unsigned i = 0; i < rmi_max_fingers; ++i) {
 +					if (mask & (1u << i)) {
 +						sweet_hid_touch((int)i, 1, cx[i], cy[i]);
@@ -1641,9 +1691,7 @@
 +					} else if (prev_mask & (1u << i)) {
 +						sweet_hid_touch((int)i, 0, prev_x[i], prev_y[i]);
 +					}
- 				}
--			} else {
--				errors = 0;
++				}
 +				prev_mask = mask;
  			}
  		}
@@ -1659,7 +1707,7 @@
  out:
  	(void)thread_terminate(current_thread());
  	thread_block(THREAD_CONTINUE_NULL);
-@@ -946,26 +799,20 @@
+@@ -946,26 +848,20 @@
  void
  sweet_touch_init(void)
  {
