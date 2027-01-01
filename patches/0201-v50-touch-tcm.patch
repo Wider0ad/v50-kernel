@@ -231,7 +231,7 @@
  {
  	uint32_t v = *(volatile uint32_t *)(base + off);
  	__asm__ volatile("dmb oshld" ::: "memory");
-@@ -165,779 +100,764 @@
+@@ -165,779 +100,768 @@
  }
  
  static void
@@ -969,6 +969,10 @@
 +	printf("%s\n", line);
  }
  
++/* Forward decls for the F34 flash path (defined below). */
++static int rmi_flash_fw(const uint8_t *fw, size_t fw_len);
++static const uint8_t fw_plg661[];
++
  static int
 -touch_focaltech(void)
 +rmi_start(void)
@@ -1675,7 +1679,7 @@
  out:
  	(void)thread_terminate(current_thread());
  	thread_block(THREAD_CONTINUE_NULL);
-@@ -946,26 +866,20 @@
+@@ -946,26 +870,20 @@
  void
  sweet_touch_init(void)
  {
@@ -1707,7 +1711,7 @@
  	if (kr == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	} else {
-@@ -973,3 +887,6809 @@
+@@ -973,3 +891,6805 @@
  	}
  }
  #endif /* ARM64_BOARD_CONFIG_SWEET */
@@ -1738,10 +1742,6 @@
 +#define RMI_V10_UI_CONTAINER        1u
 +#define RMI_V10_CORE_CODE_CONTAINER 18u
 +
-+static struct {
-+	uint8_t page, query, cmd, ctrl, data;
-+} rmi_f34;
-+static bool rmi_have_f34;
 +
 +static unsigned
 +rmi_fw_le32(const uint8_t *p)
@@ -2008,7 +2008,7 @@
 +}
 +
 +/* Embedded S3707 main-screen firmware (PLG661, V10 .img, 104112 bytes). */
-+static const uint8_t fw_plg661[] = {
++static const uint8_t fw_plg661[104112] = {
 +	0x03u, 0x94u, 0x27u, 0x4cu, 0x00u, 0x00u, 0x00u, 0x10u, 0x00u, 0x00u, 0x00u, 0x00u, 0x10u, 0x00u, 0x00u, 0x00u,
 +	0x79u, 0x2eu, 0x9au, 0x28u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
 +	0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x28u, 0x00u, 0x00u, 0x00u, 0x30u, 0x00u, 0x00u, 0x00u,
