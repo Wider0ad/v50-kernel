@@ -231,7 +231,7 @@
  {
  	uint32_t v = *(volatile uint32_t *)(base + off);
  	__asm__ volatile("dmb oshld" ::: "memory");
-@@ -165,779 +100,768 @@
+@@ -165,779 +100,806 @@
  }
  
  static void
@@ -941,6 +941,51 @@
 +	return 0;
 +}
 +
++/* Bootloader-mode PDT scan: only F34 is guaranteed to be present (F12 and the
++ * other touch functions disappear once the chip is in bootloader mode). */
++static int
++rmi_discover_bl(void)
++{
++	memset(&rmi_f34, 0, sizeof rmi_f34);
++	rmi_have_f34 = false;
++	for (unsigned page = 0; page < 10; ++page) {
++		for (int addr = (int)RMI_PDT_START; addr >= (int)RMI_PDT_END; addr -= (int)RMI_PDT_SIZE) {
++			uint8_t d[RMI_PDT_SIZE];
++			int err = rmi_read_retry((uint8_t)page, (uint8_t)addr, d, sizeof d);
++			if (err) {
++				return err;
++			}
++			if (d[5] == 0) {
++				break;
++			}
++			printf("SWEET TOUCH: FW PDT-BL p%u fn %#x q=%#x c=%#x ctl=%#x dat=%#x\n",
++			    page, d[5], d[0], d[1], d[2], d[3]);
++			if (d[5] == 0x34) {
++				rmi_f34.page = (uint8_t)page;
++				rmi_f34.query = d[0];
++				rmi_f34.cmd = d[1];
++				rmi_f34.ctrl = d[2];
++				rmi_f34.data = d[3];
++				rmi_have_f34 = true;
++			}
+ 		}
+-		mask |= 1u << id;
+-		x[id] = (int)px;
+-		y[id] = (int)py;
+ 	}
+-	err = touch_goodix_ack();
+-	if (!err) {
+-		touch_report(mask, x, y);
++	if (!rmi_have_f34) {
++		printf("SWEET TOUCH: FW BL F34 missing\n");
++		return -7;
+ 	}
+-	return err;
++	printf("SWEET TOUCH: FW BL F34 p%u q=%#x c=%#x ctl=%#x dat=%#x\n",
++	    rmi_f34.page, rmi_f34.query, rmi_f34.cmd, rmi_f34.ctrl, rmi_f34.data);
++	return 0;
+ }
+ 
 +static void
 +rmi_dump(const char *tag, uint8_t page, uint8_t addr, unsigned n)
 +{
@@ -956,19 +1001,11 @@
 +		r = snprintf(line + pos, sizeof line - pos, " %02x", v);
 +		if (r > 0) {
 +			pos += (unsigned)r;
- 		}
--		mask |= 1u << id;
--		x[id] = (int)px;
--		y[id] = (int)py;
- 	}
--	err = touch_goodix_ack();
--	if (!err) {
--		touch_report(mask, x, y);
--	}
--	return err;
++		}
++	}
 +	printf("%s\n", line);
- }
- 
++}
++
 +/* Forward decls for the F34 flash path (defined below). */
 +static int rmi_flash_fw(const uint8_t *fw, size_t fw_len);
 +static const uint8_t fw_plg661[104112];
@@ -1679,7 +1716,7 @@
  out:
  	(void)thread_terminate(current_thread());
  	thread_block(THREAD_CONTINUE_NULL);
-@@ -946,26 +870,20 @@
+@@ -946,26 +908,20 @@
  void
  sweet_touch_init(void)
  {
@@ -1711,7 +1748,7 @@
  	if (kr == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	} else {
-@@ -973,3 +891,6833 @@
+@@ -973,3 +929,6833 @@
  	}
  }
  #endif /* ARM64_BOARD_CONFIG_SWEET */
@@ -1903,7 +1940,7 @@
 +
 +	/* 3. Re-scan the PDT for the bootloader-mode F34 register bases. */
 +	rmi_page = -1;
-+	err = rmi_discover();
++	err = rmi_discover_bl();
 +	if (err) {
 +		printf("SWEET TOUCH: FW re-discover err %d\n", err);
 +		return err;
