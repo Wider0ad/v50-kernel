@@ -231,7 +231,7 @@
  {
  	uint32_t v = *(volatile uint32_t *)(base + off);
  	__asm__ volatile("dmb oshld" ::: "memory");
-@@ -165,779 +100,806 @@
+@@ -165,779 +100,821 @@
  }
  
  static void
@@ -1021,6 +1021,30 @@
 +	uint8_t q[48], st[2] = {0, 0}, val = 0, c23[2] = {0, 0}, c8[14];
 +	int err;
 +
++	/* If the touch firmware was erased (F12 missing, only bootloader F34
++	 * present), flash to recover BEFORE the F12-requiring discovery. */
++	{
++		uint32_t fwflag = 0;
++		PE_parse_boot_argn("sweetfwflash", &fwflag, sizeof(fwflag));
++		if (fwflag == 1u) {
++			err = rmi_discover();
++			if (err && !(rmi_have_f01 && rmi_have_f34)) {
++				return err;
++			}
++			printf("SWEET TOUCH: FW recover (f01=%d f12=%d f34=%d)\n",
++			    (int)rmi_have_f01, (int)rmi_have_f12, (int)rmi_have_f34);
++			err = rmi_flash_fw(fw_plg661, sizeof fw_plg661);
++			if (err) {
++				return err;
++			}
++			rmi_page = -1;
++			err = rmi_discover();
++			if (err) {
++				return err;
++			}
++		}
++	}
++
 +	err = rmi_discover();
  	if (err) {
  		return err;
@@ -1272,30 +1296,12 @@
 +		    c0, c1, nc0, nc1, st[0], st[1]);
 +	}
 +
-+	/* Optional firmware flash, gated by boot-arg sweetfwflash=1. */
-+	{
-+		uint32_t fwflag = 0;
-+		PE_parse_boot_argn("sweetfwflash", &fwflag, sizeof(fwflag));
-+		if (fwflag == 1u) {
-+			(void)rmi_flash_fw(fw_plg661, sizeof fw_plg661);
- 		}
--		return 0; /* no new touch frame: retain current contacts */
- 	}
--	unsigned n = buf[1] & 15u;
--	if (n > TOUCH_MAX) {
--		err = EIO;
--	} else if (n > 1u) {
--		err = touch_read(0x5d, NOR_EVENT_REG + NOR_FIRST_LEN, true,
--		    buf + NOR_FIRST_LEN, (n - 1u) * GOODIX_POINT_LEN);
-+
 +	/* ctrl_28: report enable = type | x | y */
 +	val = RMI_RPT_DEFAULT;
 +	err = rmi_write(rmi_f12.page, (uint8_t)(rmi_f12.ctrl + rmi_ctrl28_off), &val, 1);
 +	if (err) {
 +		return err;
- 	}
--	if (!err) {
--		err = touch_nor_parse(buf, n, st.flip, st.b->max_x, st.b->max_y, &mask, x, y);
++	}
 +	printf("SWEET TOUCH: report enable %#x -> ctrl+%u (addr %#x)\n", val,
 +	    rmi_ctrl28_off, rmi_f12.ctrl + rmi_ctrl28_off);
 +	rmi_dump("post-enable ctrl", rmi_f12.page, rmi_f12.ctrl, 24);
@@ -1308,7 +1314,8 @@
 +		for (unsigned i = 0; i < sizeof q2; ++i) {
 +			q2[i] = 0;
 +			(void)rmi_read_retry(rmi_f12.page, (uint8_t)(rmi_f12.query + i), &q2[i], 1);
-+		}
+ 		}
+-		return 0; /* no new touch frame: retain current contacts */
 +		printf("SWEET TOUCH: Qpost %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
 +		    q2[0], q2[1], q2[2], q2[3], q2[4], q2[5], q2[6], q2[7],
 +		    q2[8], q2[9], q2[10], q2[11], q2[12], q2[13], q2[14], q2[15]);
@@ -1322,10 +1329,12 @@
 +		printf("SWEET TOUCH: QMB data e=%d %02x %02x %02x %02x %02x\n",
 +		    e2, qmb[0], qmb[1], qmb[2], qmb[3], qmb[4]);
  	}
--	/* Like the vendor handler, clear the status for every touch frame seen. */
--	int ack = touch_nor_write(NOR_EVENT_REG, 0);
--	if (!err) {
--		err = ack;
+-	unsigned n = buf[1] & 15u;
+-	if (n > TOUCH_MAX) {
+-		err = EIO;
+-	} else if (n > 1u) {
+-		err = touch_read(0x5d, NOR_EVENT_REG + NOR_FIRST_LEN, true,
+-		    buf + NOR_FIRST_LEN, (n - 1u) * GOODIX_POINT_LEN);
 +	return 0;
 +}
 +
@@ -1350,14 +1359,21 @@
 +		unsigned t = x; x = y; y = t;
  	}
 -	if (!err) {
--		touch_report(mask, x, y);
+-		err = touch_nor_parse(buf, n, st.flip, st.b->max_x, st.b->max_y, &mask, x, y);
 +	if (ts_flip & 1u) {
 +		x = (V50_TOUCH_SPACE_W - 1u) - (x < V50_TOUCH_SPACE_W ? x : V50_TOUCH_SPACE_W - 1u);
  	}
--	return err;
+-	/* Like the vendor handler, clear the status for every touch frame seen. */
+-	int ack = touch_nor_write(NOR_EVENT_REG, 0);
+-	if (!err) {
+-		err = ack;
 +	if (ts_flip & 2u) {
 +		y = (V50_TOUCH_SPACE_H - 1u) - (y < V50_TOUCH_SPACE_H ? y : V50_TOUCH_SPACE_H - 1u);
-+	}
+ 	}
+-	if (!err) {
+-		touch_report(mask, x, y);
+-	}
+-	return err;
 +	*px = (int)(x < V50_TOUCH_SPACE_W ? x : V50_TOUCH_SPACE_W - 1u);
 +	*py = (int)(y < V50_TOUCH_SPACE_H ? y : V50_TOUCH_SPACE_H - 1u);
  }
@@ -1716,7 +1732,7 @@
  out:
  	(void)thread_terminate(current_thread());
  	thread_block(THREAD_CONTINUE_NULL);
-@@ -946,26 +908,20 @@
+@@ -946,26 +923,20 @@
  void
  sweet_touch_init(void)
  {
@@ -1748,7 +1764,7 @@
  	if (kr == KERN_SUCCESS) {
  		thread_deallocate(thread);
  	} else {
-@@ -973,3 +929,6855 @@
+@@ -973,3 +944,6855 @@
  	}
  }
  #endif /* ARM64_BOARD_CONFIG_SWEET */
